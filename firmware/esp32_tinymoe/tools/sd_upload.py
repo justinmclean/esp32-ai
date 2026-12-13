@@ -1,7 +1,7 @@
 """Copy TinyMoE's experts and embedding onto the CoreS3's SD card over USB, so the card
 never has to come out. The board must be running the esp32_tinymoe app.
 
-    python -I tools/sd_upload.py [--port /dev/cu.usbmodem1101] [--force] [--src DIR]
+    python -I tools/sd_upload.py [--port /dev/cu.usbmodem1101] [--force] [--src DIR] [--names ...]
 
 The board writes them to the card folder its core.bin names (/tinymoe unless set).
 
@@ -45,6 +45,8 @@ def main():
     ap.add_argument("--port", default=(glob.glob("/dev/cu.usbmodem*") or [None])[0])
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--src", default=SD, help="folder holding experts.bin and embed.bin")
+    ap.add_argument("--names", nargs="+", default=["embed.bin", "experts.bin"],
+                    help="files in --src to send (saved passages: p0.kv p0.ids ...)")
     a = ap.parse_args()
     if not a.port:
         sys.exit("no board found; pass --port")
@@ -62,7 +64,7 @@ def main():
             have[name] = (int(size), rest[1] if len(rest) > 1 else "-")
         elif s.startswith("err"):
             sys.exit("board: " + s)
-    for name in ("embed.bin", "experts.bin"):
+    for name in a.names:
         data = open(os.path.join(a.src, name), "rb").read()
         crc = f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"
         if not a.force and have.get(name) == (len(data), crc):

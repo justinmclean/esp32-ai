@@ -359,7 +359,16 @@ static uint32_t crc32(uint32_t c, const uint8_t *p, size_t n) {
   return ~c;
 }
 
-static bool knownName(const char *n) { return !strcmp(n, "experts.bin") || !strcmp(n, "embed.bin"); }
+// The model's two files, a saved passage or question (pK.kv, pK.ids, pKqJ.kv, pKqJ.ids), or qa.txt.
+static bool knownName(const char *n) {
+  if (!strcmp(n, "experts.bin") || !strcmp(n, "embed.bin") || !strcmp(n, "qa.txt")) return true;
+  if (n[0] != 'p' || !isdigit((unsigned char)n[1])) return false;
+  const char *e = n + 1;
+  while (isdigit((unsigned char)*e)) e++;
+  if (*e == 'q' && isdigit((unsigned char)e[1]))          // a saved question: pKqJ
+    for (e++; isdigit((unsigned char)*e); e++) {}
+  return !strcmp(e, ".kv") || !strcmp(e, ".ids");
+}
 
 static void put(const char *args) {
   char name[32];
@@ -537,6 +546,397 @@ static void generate(const char *prompt) {
   status("%d tokens, %.2f s a token. Tap to run again.", made, gen * per);
 }
 
+// ---- answering from a saved passage ----------------------------------------------------------
+// For the question-answering models (research/animals): the attention cache after
+// "<s>{title}: {passage}\n" is read from the card instead of being worked out, then the question
+// goes in and the answer comes out a token at a time, each token one that continues a run of
+// the passage (copy-only), until a newline. research/animals/board_cache.py writes, per passage:
+//   pK.kv   k codes [layer][pos][kv x dh], v codes, k scales [layer][pos][kv] and v scales (f32)
+//   pK.ids  int32: P, the P passage ids (with <s>), S, the S ids an answer may use
+//   pKqJ.kv, pKqJ.ids  the passage's question J: the cache of all but its last token, and its ids
+// Serial: "qa K question" answers from pK.kv; "qafull K question" works the passage out here
+// instead, to check the saved cache against; "qaq K J" asks its saved question J; "del NAME" removes one of these files.
+static const int NEWLINE = 13, QA_LIMIT = 16;
+static int qaIds[CTX], qaSrc[CTX], qaP, qaS;
+
+static bool readInts(int fd, int *dst, int n) { return readAt(fd, lseek(fd, 0, SEEK_CUR), (uint8_t *)dst, n * 4); }
+
+// Reads a saved cache file of n positions into the attention cache at positions start ..
+// start + n - 1. Call with the card bus held.
+static bool readKv(const char *path, int start, int n) {
+  int L = model.n_layers, KV = model.n_kv, KVD = KV * (model.dim / model.n_heads), C = st.ctx_len;
+  int fd = open(path, O_RDONLY);
+  struct stat s;
+  bool ok = fd >= 0 && !fstat(fd, &s) && (size_t)s.st_size == (size_t)L * n * (2 * KVD + 8 * KV);
+  size_t off = 0;
+  for (int part = 0; ok && part < 4; part++)
+    for (int l = 0; ok && l < L; l++) {
+      size_t row = part < 2 ? KVD : KV * 4;
+      uint8_t *dst = part == 0 ? (uint8_t *)(st.kcache + (size_t)l * C * KVD)
+                   : part == 1 ? (uint8_t *)(st.vcache + (size_t)l * C * KVD)
+                   : part == 2 ? (uint8_t *)(st.kscale + (size_t)l * C * KV)
+                               : (uint8_t *)(st.vscale + (size_t)l * C * KV);
+      ok = readAt(fd, off, dst + (size_t)start * row, (size_t)n * row);
+      off += (size_t)n * row;
+    }
+  if (fd >= 0) close(fd);
+  return ok;
+}
+
+static bool loadPassage(int k, bool fromCache) {
+  char path[72];
+  bool ok = false;
+  waitIdle();
+  xSemaphoreTake(cardBus, portMAX_DELAY);
+  snprintf(path, sizeof path, "%s/p%d.ids", sdDir, k);
+  int fd = open(path, O_RDONLY);
+  if (fd >= 0) {
+    ok = readInts(fd, &qaP, 1) && qaP > 0 && qaP < CTX - 40 && readInts(fd, qaIds, qaP) &&
+         readInts(fd, &qaS, 1) && qaS > 0 && qaS <= CTX && readInts(fd, qaSrc, qaS);
+    close(fd);
+  }
+  if (ok && fromCache) {
+    snprintf(path, sizeof path, "%s/p%d.kv", sdDir, k);
+    ok = readKv(path, 0, qaP);
+  }
+  xSemaphoreGive(cardBus);
+  return ok;
+}
+
+// A fixed question: its ids into q (returns how many, or -1), and the cache of all but its last
+// token, after the passage's.
+static int loadQuestion(int k, int j, int *q) {
+  char path[72];
+  int n = -1;
+  xSemaphoreTake(cardBus, portMAX_DELAY);
+  snprintf(path, sizeof path, "%s/p%dq%d.ids", sdDir, k, j);
+  int fd = open(path, O_RDONLY);
+  if (fd >= 0) {
+    if (!readInts(fd, &n, 1) || n < 1 || qaP + n + QA_LIMIT > CTX || !readInts(fd, q, n)) n = -1;
+    close(fd);
+  }
+  snprintf(path, sizeof path, "%s/p%dq%d.kv", sdDir, k, j);
+  if (n > 1 && !readKv(path, qaP, n - 1)) n = -1;
+  xSemaphoreGive(cardBus);
+  return n;
+}
+
+// The scores of the n tokens in ids, from the hidden state the last moe_forward_ex left: the
+// final norm, then only those rows of the output head.
+static void scoreTokens(const int *ids, int n, float *out) {
+  int D = model.dim;
+  size_t rb = (size_t)D / 2, sb = (size_t)D / 16;
+  const uint8_t *scales = model.head + (size_t)model.vocab * rb;
+  moe_rms(st.h, st.x, model.final_norm, D, model.eps);
+  for (int i = 0; i < n; i++) {
+    memcpy(st.rows + i * rb, model.head + (size_t)ids[i] * rb, rb);
+    memcpy(st.rows + n * rb + i * sb, scales + (size_t)ids[i] * sb, sb);
+  }
+  int64_t t0 = esp_timer_get_time();
+  st.matvec(st.rows, n, D, st.h, out);
+  headUs += esp_timer_get_time() - t0;
+}
+
+// tpl >= 0: saved question tpl, from pKqJ.kv and pKqJ.ids (its text comes from the ids).
+static char lastAns[256];                     // the last answer, for the touch screens
+static float lastSecs;
+static bool lastOk, quietAnswer;               // quietAnswer: the touch screens draw it
+
+static void answerPassage(int k, const char *question, bool fromCache, int tpl = -1) {
+  lastOk = false;
+  if (!model.rank) { status("qa needs a model exported with --lowrank"); return; }
+  resetStats();
+  int64_t t0 = esp_timer_get_time();
+  if (!loadPassage(k, fromCache)) { status("No passage %d on the card", k); return; }
+  int pos = 0;
+  if (!fromCache)
+    for (; pos < qaP; pos++) moe_forward_ex(&model, &st, qaIds[pos], pos, 0);
+  else pos = qaP;
+  int64_t t1 = esp_timer_get_time();
+  // The question as in training: after a newline, so encode "\n..." and drop up to the newline.
+  static char text[400];
+  static int q[CTX];
+  int n, skip = 0;
+  if (tpl >= 0) {
+    n = loadQuestion(k, tpl, q);
+    if (n < 1) { status("No question %d for passage %d", tpl, k); return; }
+    // Its text, for the screen: the ids are "Question: ...\nAnswer:".
+    static char qtext[200];
+    int len = 0;
+    char piece[80];
+    for (int i = 0; i < n; i++) {
+      int pl = moe_tok_piece(&tok, q[i], piece);
+      if (len + pl < (int)sizeof qtext - 1) { memcpy(qtext + len, piece, pl); len += pl; }
+    }
+    qtext[len] = 0;
+    char *b = strstr(qtext, "Question:"), *e = strstr(qtext, "\nAnswer");
+    if (e) *e = 0;
+    question = b ? b + 9 : qtext;
+    while (*question == ' ') question++;
+    Serial.printf("QUESTION %s\n", question);
+    pos += n - 1;
+    skip = n - 1;                              // only the last token is run here
+  } else {
+    snprintf(text, sizeof text, "\nQuestion: %s\nAnswer:", question);
+    n = moe_tok_encode(&tok, text, strlen(text), q, CTX);
+    while (skip < n && q[skip] != NEWLINE) skip++;
+    skip++;
+    if (n < 0 || skip >= n || pos + n - skip + QA_LIMIT > CTX) { status("Question too long"); return; }
+  }
+  Serial.print("QIDS");
+  for (int i = tpl >= 0 ? 0 : skip; i < n; i++) Serial.printf(" %d", q[i]);
+  Serial.println();
+  for (int i = skip; i < n; i++) moe_forward_ex(&model, &st, q[i], pos++, 0);
+  int64_t t2 = esp_timer_get_time();
+  // Copy-only: live holds the passage positions the answer so far ends at.
+  static int live[CTX], cand[CTX + 1], out[QA_LIMIT];
+  static float sc[CTX + 1];
+  int nLive = -1, made = 0;
+  for (; made < QA_LIMIT; made++) {
+    int nc = 0;
+    for (int i = 0; i < (nLive < 0 ? qaS : nLive); i++) {
+      int at = nLive < 0 ? i : live[i] + 1;
+      if (at >= qaS) continue;
+      int t = qaSrc[at], j = 0;
+      while (j < nc && cand[j] != t) j++;
+      if (j == nc) cand[nc++] = t;
+    }
+    if (nLive >= 0) cand[nc++] = NEWLINE;
+    if (!nc) break;
+    scoreTokens(cand, nc, sc);
+    int best = 0;
+    for (int i = 1; i < nc; i++) if (sc[i] > sc[best]) best = i;
+    int t = cand[best];
+    if (t == NEWLINE) break;
+    out[made] = t;
+    int m = 0;
+    for (int i = 0; i < (nLive < 0 ? qaS : nLive); i++) {
+      int at = nLive < 0 ? i : live[i] + 1;
+      if (at < qaS && qaSrc[at] == t) live[m++] = at;
+    }
+    nLive = m;
+    moe_forward_ex(&model, &st, t, pos++, 0);
+  }
+  int64_t t3 = esp_timer_get_time();
+  waitIdle();
+  char piece[80], ans[256];
+  int len = 0;
+  for (int i = 0; i < made; i++) {
+    int pl = moe_tok_piece(&tok, out[i], piece);
+    if (len + pl < (int)sizeof ans - 1) { memcpy(ans + len, piece, pl); len += pl; }
+  }
+  ans[len] = 0;
+  const char *a = ans;
+  while (*a == ' ') a++;
+  Serial.printf("ANSWER %d %s\n", k, a);
+  Serial.print("AIDS");
+  for (int i = 0; i < made; i++) Serial.printf(" %d", out[i]);
+  Serial.println();
+  Serial.printf("QA passage=%d tokens, %s %.2f s; question %d tokens run %.2f s; answer %d tokens %.2f s; head %.3f s\n",
+                qaP, fromCache ? "loaded in" : "worked out in", (t1 - t0) / 1e6, n - skip, (t2 - t1) / 1e6,
+                made, (t3 - t2) / 1e6, headUs / 1e6);
+  snprintf(lastAns, sizeof lastAns, "%s", a);
+  lastSecs = (t3 - t0) / 1e6;
+  lastOk = true;
+  if (quietAnswer) return;
+  textStart(question);
+  textAdd("\n> ", 3);
+  textAdd(a, strlen(a));
+  status("Answered in %.1f s", (t3 - t0) / 1e6);
+}
+
+// ---- the animal Q&A screens ----------------------------------------------------------------
+// qa.txt on the card lists the saved questions, one a line: "K<tab>J<tab>animal<tab>question"
+// (research/animals/board_cache.py writes it). Pick an animal, tap one of its questions, and
+// the board answers it from the saved passage. The animal screen shows a random SHOWN of them,
+// and "New animals" picks another lot. Serial "tap X Y" taps the screen there.
+static const int QA_MAX = 1024, ANIMALS_MAX = 256, BTN_MAX = 12, SHOWN = 4;
+struct QaItem { int k, j, animal; char q[100]; };
+static QaItem *qaItems;                        // QA_MAX of them, in PSRAM (about 110 KB)
+static int nQa;
+static char (*animals)[32];                    // ANIMALS_MAX names, in PSRAM
+static int nAnimals, shown[SHOWN], nShown;
+static enum { UI_OFF, UI_ANIMALS, UI_QUESTIONS, UI_ANSWER } ui;
+static int uiAnimal, uiItem;
+struct Btn { int x, y, w, h, id; };
+static Btn btns[BTN_MAX];
+static int nBtns;
+static const int BACK = -1, NEW_ANIMALS = -3;
+static const uint16_t BTN_FILL = 0x2945, BTN_EDGE = 0x5AEB, DIM = 0x8410;
+
+static bool loadIndex() {
+  char path[72], line[200];
+  snprintf(path, sizeof path, "%s/qa.txt", sdDir);
+  if (!qaItems) qaItems = (QaItem *)heap_caps_malloc(QA_MAX * sizeof(QaItem), MALLOC_CAP_SPIRAM);
+  if (!animals) animals = (char (*)[32])heap_caps_malloc(ANIMALS_MAX * 32, MALLOC_CAP_SPIRAM);
+  if (!qaItems || !animals) { Serial.println("qa.txt: no PSRAM for the list"); return false; }
+  waitIdle();
+  xSemaphoreTake(cardBus, portMAX_DELAY);
+  FILE *f = fopen(path, "r");
+  nQa = nAnimals = 0;
+  while (f && nQa < QA_MAX && fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    char *k = strtok(line, "\t"), *j = strtok(nullptr, "\t"), *a = strtok(nullptr, "\t"),
+         *q = strtok(nullptr, "\t");
+    if (!k || !j || !a || !q) continue;
+    int n = 0;
+    while (n < nAnimals && strcmp(animals[n], a)) n++;
+    if (n == nAnimals) {
+      if (nAnimals == ANIMALS_MAX) continue;
+      snprintf(animals[nAnimals++], 32, "%s", a);
+    }
+    qaItems[nQa] = {atoi(k), atoi(j), n, ""};
+    snprintf(qaItems[nQa++].q, sizeof qaItems->q, "%s", q);
+  }
+  if (f) fclose(f);
+  xSemaphoreGive(cardBus);
+  Serial.printf("qa.txt: %d questions about %d animals\n", nQa, nAnimals);
+  return nQa > 0;
+}
+
+// Word-wraps s into lines no wider than w in the current font; returns how many.
+static int wrap(const char *s, int w, char lines[][100], int maxLines) {
+  int n = 0;
+  lines[0][0] = 0;
+  while (*s && n < maxLines) {
+    while (*s == ' ') s++;
+    const char *e = s;
+    while (*e && *e != ' ') e++;
+    char word[100];
+    snprintf(word, sizeof word, "%.*s", (int)(e - s), s);
+    char tryLine[200];
+    snprintf(tryLine, sizeof tryLine, "%s%s%s", lines[n], lines[n][0] ? " " : "", word);
+    if (lines[n][0] && M5.Display.textWidth(tryLine) > w) {
+      if (++n == maxLines) break;
+      snprintf(lines[n], 100, "%s", word);
+    } else snprintf(lines[n], 100, "%s", tryLine);
+    s = e;
+  }
+  return n < maxLines && lines[n][0] ? n + 1 : n;
+}
+
+static int drawWrapped(const char *s, int x, int y, int w, int maxLines) {
+  static char lines[8][100];
+  int n = wrap(s, w, lines, maxLines < 8 ? maxLines : 8), h = M5.Display.fontHeight();
+  for (int i = 0; i < n; i++) M5.Display.drawString(lines[i], x, y + i * h);
+  return y + n * h;
+}
+
+static void button(int x, int y, int w, int h, int id, const char *label, bool centre) {
+  if (nBtns < BTN_MAX) btns[nBtns++] = {x, y, w, h, id};
+  M5.Display.fillRoundRect(x, y, w, h, 6, BTN_FILL);
+  M5.Display.drawRoundRect(x, y, w, h, 6, BTN_EDGE);
+  M5.Display.setTextColor(TFT_WHITE, BTN_FILL);
+  static char lines[3][100];
+  int n = wrap(label, w - 16, lines, 3), fh = M5.Display.fontHeight();
+  while (n > 1 && n * fh > h - 4) n--;
+  int y0 = y + (h - n * fh) / 2;
+  M5.Display.setTextDatum(centre ? top_center : top_left);
+  for (int i = 0; i < n; i++) M5.Display.drawString(lines[i], centre ? x + w / 2 : x + 8, y0 + i * fh);
+  M5.Display.setTextDatum(top_left);
+}
+
+static void clearBody() {
+  nBtns = 0;
+  M5.Display.fillRect(0, 20, M5.Display.width(), M5.Display.height() - 20, TFT_BLACK);
+}
+
+// A new random SHOWN animals (all of them if there are no more), none from the last lot when
+// there are enough to choose from.
+static void pickAnimals() {
+  int last[SHOWN], nLast = nShown;
+  memcpy(last, shown, sizeof last);
+  nShown = 0;
+  int want = nAnimals < SHOWN ? nAnimals : SHOWN;
+  for (int tries = 0; nShown < want && tries < 1000; tries++) {
+    int a = esp_random() % nAnimals, dup = 0;
+    for (int i = 0; i < nShown; i++) dup |= shown[i] == a;
+    if (nAnimals >= 2 * SHOWN)
+      for (int i = 0; i < nLast; i++) dup |= last[i] == a;
+    if (!dup) shown[nShown++] = a;
+  }
+}
+
+static void drawAnimals() {
+  ui = UI_ANIMALS;
+  if (!nShown) pickAnimals();
+  clearBody();
+  drawStatus("Ask about an animal");
+  Serial.print("SCREEN animals:");
+  for (int i = 0; i < nShown; i++) Serial.printf(" %s;", animals[shown[i]]);
+  Serial.println();
+  int W = M5.Display.width(), more = nAnimals > nShown, top = 26, bottom = M5.Display.height() - (more ? 34 : 4);
+  int step = (bottom - top) / nShown, bh = step - 6 < 52 ? step - 6 : 52;
+  M5.Display.setFont(&fonts::FreeSans12pt7b);
+  for (int i = 0; i < nShown; i++) button(4, top + i * step, W - 8, bh, shown[i], animals[shown[i]], true);
+  M5.Display.setFont(&fonts::Font2);
+  if (more) button(W - 134, M5.Display.height() - 30, 130, 28, NEW_ANIMALS, "New animals >", true);
+}
+
+static void drawQuestions() {
+  ui = UI_QUESTIONS;
+  clearBody();
+  screenStatus("%s: tap a question", animals[uiAnimal]);
+  Serial.printf("SCREEN questions: %s\n", animals[uiAnimal]);
+  int idx[5], n = 0;
+  for (int i = 0; i < nQa; i++) if (qaItems[i].animal == uiAnimal && n < 5) idx[n++] = i;
+  int W = M5.Display.width(), top = 24, bottom = M5.Display.height() - 34;
+  int step = (bottom - top) / (n ? n : 1), bh = step - 4 < 44 ? step - 4 : 44;
+  M5.Display.setFont(&fonts::Font2);
+  for (int i = 0; i < n; i++) button(4, top + i * step, W - 8, bh, idx[i], qaItems[idx[i]].q, false);
+  button(4, M5.Display.height() - 30, 110, 28, BACK, "< Animals", true);
+}
+
+static void drawAnswer(bool thinking) {
+  ui = UI_ANSWER;
+  clearBody();
+  QaItem &it = qaItems[uiItem];
+  drawStatus(animals[it.animal]);
+  Serial.printf("SCREEN answer: %s\n", thinking ? "thinking" : lastOk ? lastAns : "failed");
+  int W = M5.Display.width(), H = M5.Display.height();
+  M5.Display.setFont(&fonts::Font2);
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  int y = drawWrapped(it.q, 6, 28, W - 12, 3) + 14;
+  M5.Display.setFont(&fonts::FreeSansBold12pt7b);
+  if (thinking) {
+    M5.Display.setTextColor(DIM, TFT_BLACK);
+    M5.Display.drawString("Thinking...", 6, y);
+  } else if (!lastOk || !lastAns[0]) {
+    M5.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
+    drawWrapped(lastOk ? "(no answer)" : "Couldn't answer: see the status line", 6, y, W - 12, 4);
+  } else {
+    M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
+    drawWrapped(lastAns, 6, y, W - 12, 5);
+  }
+  M5.Display.setFont(&fonts::Font2);
+  M5.Display.setTextColor(DIM, TFT_BLACK);
+  if (!thinking) {
+    char t[48];
+    snprintf(t, sizeof t, "Answered in %.1f s. Tap to go back.", lastSecs);
+    M5.Display.drawString(t, 6, H - 20);
+  }
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+}
+
+static void uiTap(int x, int y) {
+  if (ui == UI_ANSWER) { drawQuestions(); return; }
+  int id = -2;
+  for (int i = 0; i < nBtns; i++)
+    if (x >= btns[i].x && x < btns[i].x + btns[i].w && y >= btns[i].y && y < btns[i].y + btns[i].h) id = btns[i].id;
+  if (id == -2) return;
+  if (id == NEW_ANIMALS) { pickAnimals(); drawAnimals(); return; }
+  if (ui == UI_ANIMALS) { uiAnimal = id; drawQuestions(); return; }
+  if (id == BACK) { drawAnimals(); return; }
+  uiItem = id;
+  drawAnswer(true);
+  Serial.printf("TAP question %d %d: %s\n", qaItems[id].k, qaItems[id].j, qaItems[id].q);
+  quietAnswer = true;
+  answerPassage(qaItems[id].k, qaItems[id].q, true, qaItems[id].j);
+  quietAnswer = false;
+  drawAnswer(false);
+  M5.update();                                   // drop taps made while it was thinking
+}
+
 // ---- start ---------------------------------------------------------------------------------
 static void *ps(size_t n) { return heap_caps_aligned_alloc(16, n, MALLOC_CAP_SPIRAM); }
 
@@ -614,6 +1014,7 @@ void setup() {
                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
   if (!sdOk) status("No SD card");
   else if (!openSdFiles()) status("SD card: no model files. Run tools/sd_upload.py");
+  else if (model.rank && loadIndex()) drawAnimals();
   else status("Ready. Tap for the demo, or type a prompt.");
 }
 
@@ -628,13 +1029,49 @@ void loop() {
     len = 0;
     if (!strncmp(line, "put ", 4)) { if (sdOk) put(line + 4); else Serial.println("err no card"); }
     else if (!strcmp(line, "stat")) { if (sdOk) statFiles(); else Serial.println("err no card"); }
+    else if (!strncmp(line, "del ", 4)) {          // "del NAME": remove a saved passage or question
+      char path[72];
+      snprintf(path, sizeof path, "%s/%s", sdDir, line + 4);
+      if (!sdOk || !knownName(line + 4) || !strcmp(line + 4, "experts.bin") || !strcmp(line + 4, "embed.bin"))
+        Serial.println("err usage: del pK.kv");
+      else {
+        waitIdle();
+        xSemaphoreTake(cardBus, portMAX_DELAY);
+        int r = unlink(path);
+        xSemaphoreGive(cardBus);
+        Serial.println(r ? "err missing" : "done");
+      }
+    }
+    else if (!strncmp(line, "tap ", 4) && ui) {      // "tap X Y": as if the screen was tapped there
+      int x, y;
+      if (sscanf(line + 4, "%d %d", &x, &y) == 2) uiTap(x, y);
+      Serial.println("TAPPED");
+    }
+    else if (!strcmp(line, "index") && sdOk) { nShown = 0; if (loadIndex()) drawAnimals(); }   // reread qa.txt
+    else if (!strncmp(line, "qaq ", 4) && modelOk) {   // "qaq K J": saved question J on passage K
+      int k, j;
+      if (sscanf(line + 4, "%d %d", &k, &j) != 2) Serial.println("err usage: qaq K J");
+      else if (!filesOk && !openSdFiles()) status("SD card: no model files");
+      else { answerPassage(k, "", true, j); if (ui) ui = UI_ANSWER; }
+    }
+    else if ((!strncmp(line, "qa ", 3) || !strncmp(line, "qafull ", 7)) && modelOk) {
+      bool full = line[2] == 'f';
+      char *p = line + (full ? 7 : 3), *end;
+      long k = strtol(p, &end, 10);
+      while (*end == ' ') end++;
+      if (end == p || !*end) Serial.println("err usage: qa K question");
+      else if (!filesOk && !openSdFiles()) status("SD card: no model files");
+      else { answerPassage((int)k, end, !full); if (ui) ui = UI_ANSWER; }
+    }
     else if (line[0] && modelOk) {
       if (!filesOk && !openSdFiles()) status("SD card: no model files");
-      else generate(line);
+      else { generate(line); if (ui) ui = UI_ANSWER; }
     }
   }
   M5.update();
-  if (modelOk && M5.Touch.getDetail().wasClicked()) {
+  auto t = M5.Touch.getDetail();
+  if (ui && t.wasClicked()) uiTap(t.x, t.y);
+  else if (modelOk && t.wasClicked()) {
     if (!filesOk && !openSdFiles()) status("SD card: no model files");
     else generate(demo[0] ? demo : DEMO);
   }

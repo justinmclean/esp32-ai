@@ -6,6 +6,8 @@
 #include "esp_partition.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "esp_async_memcpy.h"
+#include "esp_cache.h"
 #include "moe.h"
 #include "moe_s3.h"
 
@@ -111,6 +113,96 @@ static void runShapes(const uint8_t *flash) {
   }
 }
 
+// Can a DMA copy into internal SRAM hide the PSRAM reads? The 2-bit kernel on weights in
+// PSRAM, against a pipeline where the DMA engine copies the next block of rows into one SRAM
+// buffer while the kernel works on the other. A block of rows, copied as its codes then its
+// scales, is a matrix of its own, so each block is a separate matvec call. Then: does a DMA
+// copy from PSRAM slow the kernel reading flash at the same time (they share one bus)?
+static async_memcpy_handle_t dma;
+static volatile int dmaDone;
+static bool IRAM_ATTR dmaCb(async_memcpy_handle_t, async_memcpy_event_t *, void *) {
+  dmaDone = dmaDone + 1;
+  return false;
+}
+static void dmaWait(int n) { while (dmaDone < n) {} }
+
+static void runDma(const uint8_t *flash) {
+  async_memcpy_config_t cfg = ASYNC_MEMCPY_DEFAULT_CONFIG();
+  cfg.backlog = 16;
+  cfg.dma_burst_size = 32;
+  if (esp_async_memcpy_install(&cfg, &dma) != ESP_OK) { Serial.println("\nDMA: install failed"); return; }
+  static const Shape Q2[] = {{"q2 dense w1 768x384", 2, 768, 384}, {"q2 dense w2 384x768", 2, 384, 768}};
+  for (const Shape &s : Q2) {
+    size_t n = allBytes(s), rowB = (size_t)s.cols * 2 / 8, rowS = (size_t)s.cols / 32 * 2;
+    uint8_t *psram = (uint8_t *)heap_caps_aligned_alloc(64, n, MALLOC_CAP_SPIRAM);
+    uint8_t *sram = (uint8_t *)heap_caps_aligned_alloc(64, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (!psram || !sram) { Serial.println("DMA: no memory"); free(psram); free(sram); continue; }
+    fill(psram, s);
+    fill(sram, s);
+    esp_cache_msync(psram, n, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+    Serial.printf("\n%s, 2-bit: %u bytes\n", s.name, (unsigned)n);
+    line("matvec", "psram", timeIt([&] { moe_s3_matvec2(psram, s.rows, s.cols, x, y); }), n);
+    line("matvec", "sram", timeIt([&] { moe_s3_matvec2(sram, s.rows, s.cols, x, y); }), n);
+    line("DMA copy only", "->sram", timeIt([&] {
+      dmaDone = 0;
+      esp_async_memcpy(dma, sram, psram, n, dmaCb, nullptr);
+      dmaWait(1);
+    }), n);
+    static float ref[2048], got[2048];
+    moe_s3_matvec2(psram, s.rows, s.cols, x, ref);
+    for (int R : {32, 64, 128, 256}) {
+      if (s.rows % R) continue;
+      size_t cb = R * rowB, sb = R * rowS;
+      uint8_t *buf[2] = {sram, sram + cb + sb};   // two blocks fit in the matrix-sized buffer
+      auto issue = [&](int b, uint8_t *dst) {
+        esp_async_memcpy(dma, dst, psram + (size_t)b * cb, cb, nullptr, nullptr);
+        esp_async_memcpy(dma, dst + cb, psram + (size_t)s.rows * rowB + (size_t)b * sb, sb, dmaCb, nullptr);
+      };
+      int nb = s.rows / R;
+      int64_t us = timeIt([&] {
+        dmaDone = 0;
+        issue(0, buf[0]);
+        for (int b = 0; b < nb; b++) {
+          dmaWait(b + 1);                        // block b is in buf[b & 1]
+          if (b + 1 < nb) issue(b + 1, buf[(b + 1) & 1]);
+          moe_s3_matvec2(buf[b & 1], R, s.cols, x, got + b * R);
+        }
+      });
+      float diff = 0;
+      for (int i = 0; i < s.rows; i++) diff = fmaxf(diff, fabsf(got[i] - ref[i]));
+      char what[32];
+      snprintf(what, sizeof what, "DMA pipeline %d rows", R);
+      Serial.printf("%-22s %-6s %8lld us  %6.2f MB/s of weights, max diff %g\n", what, "psram",
+                    (long long)us, n / (double)us, diff);
+    }
+    free(psram);
+    free(sram);
+  }
+  if (!flash) return;
+  // The flash read while DMA streams PSRAM into SRAM: queue enough copies to outlast it.
+  Shape s = {"q2 dense w1 768x384", 2, 768, 384};
+  size_t codes = codeBytes(s);
+  uint8_t *src = (uint8_t *)heap_caps_aligned_alloc(64, 65536, MALLOC_CAP_SPIRAM);
+  uint8_t *dst = (uint8_t *)heap_caps_aligned_alloc(64, 65536, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+  if (!src || !dst) { Serial.println("DMA: no memory for the bus test"); return; }
+  auto flashDots = [&] {
+    for (int r0 = 0; r0 < s.rows; r0 += MOE_S3_BLOCK)
+      moe_s3_dots2(flash + (size_t)r0 * s.cols / 4, moe_s3_xq, moe_s3_d, MOE_S3_BLOCK, s.cols / 128);
+  };
+  Serial.printf("\nflash while DMA reads PSRAM (%u bytes of 2-bit codes)\n", (unsigned)codes);
+  line("dot kernel", "flash", timeIt(flashDots), codes);
+  line("dot kernel + DMA", "flash", timeIt([&] {
+    dmaDone = 0;
+    for (int i = 0; i < 12; i++) esp_async_memcpy(dma, dst, src, 65536, dmaCb, nullptr);
+    flashDots();
+    int64_t t = esp_timer_get_time();
+    dmaWait(12);
+    if (esp_timer_get_time() - t < 50) Serial.println("  (DMA finished before the kernel: queue more)");
+  }), codes);
+  free(src);
+  free(dst);
+}
+
 void setup() {
   Serial.begin(115200);
   delay(3000);
@@ -128,6 +220,7 @@ void setup() {
   const uint8_t *flash = (const uint8_t *)fbase;
 
   runShapes(flash);
+  runDma(flash);
   Serial.println("\ndone");
 }
 

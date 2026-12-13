@@ -40,7 +40,10 @@ def encode(tok, ex, passage=True):
 
 def batch(tok, exs, passage=True):
     seqs = [encode(tok, e, passage) for e in exs]
-    T = max(len(s) for s, _ in seqs)
+    # Padded up to a multiple of 64: every new length makes MPS cache more buffers, and
+    # SQuAD's spread of lengths ran it out of memory. The padding is after each sequence and
+    # outside the mask, so with causal attention it changes nothing.
+    T = -(-max(len(s) for s, _ in seqs) // 64) * 64 + 1
     ids = torch.zeros(len(seqs), T, dtype=torch.long)
     mask = torch.zeros(len(seqs), T - 1)
     for i, (s, a) in enumerate(seqs):

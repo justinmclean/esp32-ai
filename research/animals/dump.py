@@ -9,8 +9,9 @@ An animal is an article in a category up to two levels below Mammals, Birds, Rep
 Amphibians, Fish or Insects. Its wikitext is cleaned to plain sentences (templates, tables,
 references, files and the reference sections dropped, links reduced to their text), and whole
 sentences are packed into passages of 60 to 110 tokens (TinyMoE's tokeniser), at most 4 an
-animal. 600 animals are kept, 20% of them held out by name. Writes articles.jsonl and
-passages.jsonl.
+animal. 600 animals are kept (ANIMALS_TARGET=0 keeps them all), 20% of them held out by name.
+Writes articles.jsonl and passages.jsonl. An optional third argument names an earlier
+passages.jsonl: its animals keep their split, so held-out scores stay comparable.
 """
 import json
 import os
@@ -22,7 +23,8 @@ import xml.etree.ElementTree as ET
 from tokenizers import Tokenizer
 
 ROOTS = ["Mammals", "Birds", "Reptiles", "Amphibians", "Fish", "Insects"]
-TARGET, MIN_WORDS, MAX_PER, LO, HI = 600, 120, 4, 60, 110
+TARGET = int(os.environ.get("ANIMALS_TARGET", 600)) or 10 ** 9
+MIN_WORDS, MAX_PER, LO, HI = 120, 4, 60, 110
 SKIP_SECTIONS = {"references", "other websites", "related pages", "notes", "gallery", "sources",
                  "further reading", "external links", "references and notes", "bibliography"}
 CAT = re.compile(r"\[\[\s*Category\s*:\s*([^\]|]+)", re.I)
@@ -112,7 +114,7 @@ def read_dump(stream):
     return parents, pages
 
 
-def main(out_dir, tok_path):
+def main(out_dir, tok_path, prev=None):
     os.makedirs(out_dir, exist_ok=True)
     tok = Tokenizer.from_file(tok_path)
     parents, pages = read_dump(sys.stdin.buffer)
@@ -149,7 +151,13 @@ def main(out_dir, tok_path):
             a = {"title": t, "group": root, "text": body, "passages": ps}
             arts.append(a)
             f.write(json.dumps(a) + "\n")
-    held = set(random.Random(1).sample([a["title"] for a in arts], len(arts) // 5))
+    split = {}
+    if prev:
+        for line in open(prev):
+            r = json.loads(line)
+            split[r["title"]] = r["split"]
+    new = [a["title"] for a in arts if a["title"] not in split]
+    held = set(random.Random(1).sample(new, len(new) // 5)) | {t for t, s in split.items() if s == "test"}
     n = 0
     with open(f"{out_dir}/passages.jsonl", "w") as f:
         for a in arts:
@@ -163,4 +171,4 @@ def main(out_dir, tok_path):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:3])
+    main(*sys.argv[1:4])

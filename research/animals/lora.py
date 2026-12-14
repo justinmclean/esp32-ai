@@ -13,7 +13,12 @@ them) and writes the LoRA to artifacts/tinymoe/OUT/lora.safetensors.
     python -I research/animals/lora.py artifacts/tinymoe --data artifacts/animals_more \
         --score-full hf_qa_w1_more
 
-scores a fully fine-tuned model the same way, to compare against.
+scores a fully fine-tuned model the same way, to compare against, and
+
+    python -I research/animals/lora.py artifacts/tinymoe --score-lora lora_qa_r8 --lora-bits 8
+
+scores a saved LoRA with its A and B rounded as the board would keep them: signed integers of
+that many bits, one scale for each row.
 """
 import argparse
 import json
@@ -71,6 +76,14 @@ def make_lora(W, cfg, rank, seed=0):
     return A, B
 
 
+def round_rows(m, bits):
+    """m with each row rounded to signed bits-bit steps of its own scale (largest value / top
+    code), as the board would store it."""
+    top = 2 ** (bits - 1) - 1
+    scale = m.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / top
+    return (m / scale).round().clamp(-top, top) * scale
+
+
 @torch.no_grad()
 def copy_scores(net, tok, test, tag):
     rows, ex, f = [], 0, 0.0
@@ -98,6 +111,8 @@ def main():
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--score-full", default=None, help="score this fully fine-tuned model and stop")
+    ap.add_argument("--score-lora", default=None, help="score this saved LoRA and stop")
+    ap.add_argument("--lora-bits", type=int, default=8, help="with --score-lora: round A and B to this (0: don't)")
     ap.add_argument("--runs", default="runs")
     args = ap.parse_args()
     torch.manual_seed(0)
@@ -107,6 +122,9 @@ def main():
     test = [e for e in qa if e["split"] == "test"]
     print(f"{len(train)} training questions, {len(test)} on {len({e['title'] for e in test})} held-out animals")
 
+    if args.score_lora:
+        meta = json.load(open(f"{args.art}/{args.score_lora}/lora.json"))
+        args.base = meta["base"]
     name = args.score_full or args.base
     cfg = json.load(open(f"{args.art}/{name}/config.json"))
     W = {k: v.to(DEV).float() for k, v in load_safetensors(f"{args.art}/{name}/model.safetensors").items()}
@@ -118,6 +136,19 @@ def main():
         report(args.score_full, net, tok, test)
         rows = copy_scores(net, tok, test, args.score_full)
         json.dump(rows, open(f"{args.runs}/animals-lora-full-{args.score_full}.json", "w"), indent=1)
+        return
+
+    if args.score_lora:
+        L = load_safetensors(f"{args.art}/{args.score_lora}/lora.safetensors")
+        A = {k[:-7]: v.to(DEV).float() for k, v in L.items() if k.endswith(".lora_A")}
+        B = {k[:-7]: v.to(DEV).float() for k, v in L.items() if k.endswith(".lora_B")}
+        if args.lora_bits:
+            A = {k: round_rows(v, args.lora_bits) for k, v in A.items()}
+            B = {k: round_rows(v, args.lora_bits) for k, v in B.items()}
+        net = LoraNet(W, cfg, A, B, meta["scale"])
+        bits = f"{args.lora_bits}-bit" if args.lora_bits else "unrounded"
+        rows = copy_scores(net, tok, test, f"{args.score_lora}, {bits}")
+        json.dump(rows, open(f"{args.runs}/animals-{args.score_lora}-{bits}.json", "w"), indent=1)
         return
 
     A, B = make_lora(W, cfg, args.rank)

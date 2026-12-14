@@ -61,6 +61,16 @@
 //   moe_state_init(&s, &m, ctx_len, alloc);      // NULL alloc: malloc
 //   s.get_expert = ...; s.get_embed = ...; s.ctx = ...;
 //   moe_forward(&m, &s, token, pos);             // s.logits: next-token scores
+//
+// A LoRA add-on (research/animals/lora_export.py writes it) changes what the model does
+// without touching its file: each layer's q, k, v, o and its one expert's w1, w3, w2 each get
+// y += scale x B (A x), with A [rank x in] and B [out x rank] as int8 rows, one float scale a
+// row. Only for models with one expert (the dense ones). Load it anywhere in memory:
+//   MoeLora lo; moe_lora_load(&lo, &m, lora_file); s.lora = &lo;   // s.lora = NULL: without
+//
+// LoRA file layout, little endian: "TLRA", version (1), rank, layers, targets (7), bits (8),
+// scale (f32), then for each layer and each target in the order above: A's codes, A's row
+// scales (f32), B's codes, B's row scales (f32), each part starting on a 4-byte boundary.
 #pragma once
 #include <math.h>
 #include <stdint.h>
@@ -104,6 +114,21 @@ typedef struct {
   const uint8_t *pinned[MOE_MAX_LAYERS * MOE_MAX_EXPERTS];   // NULL: not pinned
 } MoeModel;
 
+// A LoRA add-on, as described at the top.
+#define MOE_LORA_TARGETS 7
+enum { MOE_LORA_Q, MOE_LORA_K, MOE_LORA_V, MOE_LORA_O, MOE_LORA_W1, MOE_LORA_W3, MOE_LORA_W2 };
+#define MOE_LORA_MAX_RANK 64
+typedef struct {
+  int rows, cols;                        // of the matrix it changes: out x in
+  const int8_t *a, *b;                   // A [rank x cols], B [rows x rank]
+  const float *sa, *sb;                  // their row scales
+} MoeLoraMat;
+typedef struct {
+  int rank;
+  float scale;
+  MoeLoraMat mat[MOE_MAX_LAYERS][MOE_LORA_TARGETS];
+} MoeLora;
+
 // y[rows] = W x. Replace on the board with a faster or two-core version; it must give the
 // same result as moe_matvec_q4.
 typedef void (*MoeMatvec)(const uint8_t *w, int rows, int cols, const float *x, float *y);
@@ -126,6 +151,7 @@ typedef struct {
   void (*prefetch)(void *ctx, int layer, const int *experts, int n);
   void (*release)(void *ctx, int layer, int expert);
   int prefetch_k;
+  const MoeLora *lora;                  // optional add-on, NULL: the model as it is
   MoeMatvec matvec;                     // 4-bit matrices
   MoeMatvec matvec3;                    // 3-bit experts
   MoeMatvec matvec2;                    // 2-bit experts
@@ -342,6 +368,69 @@ static int moe_load(MoeModel *m, const uint8_t *base) {
   return 0;
 }
 
+// Reads a LoRA file for model m. Returns 0, or -1 if it doesn't fit the model.
+static int moe_lora_load(MoeLora *lo, const MoeModel *m, const uint8_t *p) {
+  if (memcmp(p, "TLRA", 4) || moe_u32(p + 4) != 1) return -1;
+  int rank = (int)moe_u32(p + 8), layers = (int)moe_u32(p + 12);
+  if (rank < 1 || rank > MOE_LORA_MAX_RANK || layers != m->n_layers || moe_u32(p + 16) != MOE_LORA_TARGETS ||
+      moe_u32(p + 20) != 8 || m->n_experts != 1)
+    return -1;
+  memset(lo, 0, sizeof *lo);
+  lo->rank = rank;
+  memcpy(&lo->scale, p + 24, 4);
+  int D = m->dim, KVD = m->n_kv * (m->dim / m->n_heads), F = m->ffn;
+  const int shape[MOE_LORA_TARGETS][2] = {{D, D}, {KVD, D}, {KVD, D}, {D, D}, {F, D}, {F, D}, {D, F}};
+  size_t off = 28;
+  for (int l = 0; l < layers; l++)
+    for (int t = 0; t < MOE_LORA_TARGETS; t++) {
+      MoeLoraMat *x = &lo->mat[l][t];
+      x->rows = shape[t][0];
+      x->cols = shape[t][1];
+      off = (off + 3) & ~(size_t)3;
+      x->a = (const int8_t *)(p + off);  off += (size_t)rank * x->cols;
+      off = (off + 3) & ~(size_t)3;
+      x->sa = (const float *)(p + off);  off += (size_t)rank * 4;
+      x->b = (const int8_t *)(p + off);  off += (size_t)x->rows * rank;
+      off = (off + 3) & ~(size_t)3;
+      x->sb = (const float *)(p + off);  off += (size_t)x->rows * 4;
+    }
+  return 0;
+}
+
+// The size of a LoRA file for this rank and model, to check a read against.
+static size_t moe_lora_bytes(const MoeModel *m, int rank) {
+  int D = m->dim, KVD = m->n_kv * (m->dim / m->n_heads), F = m->ffn;
+  const int shape[MOE_LORA_TARGETS][2] = {{D, D}, {KVD, D}, {KVD, D}, {D, D}, {F, D}, {F, D}, {D, F}};
+  size_t off = 28;
+  for (int l = 0; l < m->n_layers; l++)
+    for (int t = 0; t < MOE_LORA_TARGETS; t++) {
+      off = (off + 3) & ~(size_t)3; off += (size_t)rank * shape[t][1];
+      off = (off + 3) & ~(size_t)3; off += (size_t)rank * 4 + (size_t)shape[t][0] * rank;
+      off = (off + 3) & ~(size_t)3; off += (size_t)shape[t][0] * 4;
+    }
+  return off;
+}
+
+// y += scale x B (A x) for one of layer l's matrices, if there's an add-on.
+static void moe_lora_add(const MoeState *s, int l, int target, const float *x, float *y) {
+  if (!s->lora) return;
+  const MoeLora *lo = s->lora;
+  const MoeLoraMat *w = &lo->mat[l][target];
+  float t[MOE_LORA_MAX_RANK];
+  for (int i = 0; i < lo->rank; i++) {
+    const int8_t *a = w->a + (size_t)i * w->cols;
+    float d = 0;
+    for (int j = 0; j < w->cols; j++) d += (float)a[j] * x[j];
+    t[i] = d * w->sa[i] * lo->scale;
+  }
+  for (int r = 0; r < w->rows; r++) {
+    const int8_t *b = w->b + (size_t)r * lo->rank;
+    float d = 0;
+    for (int i = 0; i < lo->rank; i++) d += (float)b[i] * t[i];
+    y[r] += d * w->sb[r];
+  }
+}
+
 static size_t moe_embed_row_bytes(const MoeModel *m) { return moe_q4_bytes(1, m->dim); }
 
 // The attention cache: int8 keys and values, and a float scale per position and kv head.
@@ -545,6 +634,9 @@ static void moe_forward_ex(const MoeModel *m, MoeState *s, int token, int pos, i
     s->matvec(m->wq[l], D, D, s->h, s->q);
     s->matvec(m->wk[l], KVD, D, s->h, s->k);
     s->matvec(m->wv[l], KVD, D, s->h, s->v);
+    moe_lora_add(s, l, MOE_LORA_Q, s->h, s->q);
+    moe_lora_add(s, l, MOE_LORA_K, s->h, s->k);
+    moe_lora_add(s, l, MOE_LORA_V, s->h, s->v);
     moe_rope(s->q, H, Dh, s->rope_cos, s->rope_sin);
     moe_rope(s->k, KV, Dh, s->rope_cos, s->rope_sin);
     MOE_TIC(ta);
@@ -584,6 +676,7 @@ static void moe_forward_ex(const MoeModel *m, MoeState *s, int token, int pos, i
     }
     MOE_TOC(ta, moe_attn_core_us);
     s->matvec(m->wo[l], D, D, s->att, s->y);
+    moe_lora_add(s, l, MOE_LORA_O, s->att, s->y);
     for (int i = 0; i < D; i++) s->x[i] += s->y[i];
 
     // Router: softmax over the experts, the top k, their weights renormalised.
@@ -659,8 +752,11 @@ static void moe_forward_ex(const MoeModel *m, MoeState *s, int token, int pos, i
       const uint8_t *w3 = w1 + moe_expert_mat_bytes(m, F, D), *w2 = w3 + moe_expert_mat_bytes(m, F, D);
       mv(w1, F, D, s->h, s->a);
       mv(w3, F, D, s->h, s->b);
+      moe_lora_add(s, l, MOE_LORA_W1, s->h, s->a);
+      moe_lora_add(s, l, MOE_LORA_W3, s->h, s->b);
       for (int i = 0; i < F; i++) s->a[i] = s->a[i] / (1.0f + expf(-s->a[i])) * s->b[i];
       mv(w2, D, F, s->a, acc);
+      moe_lora_add(s, l, MOE_LORA_W2, s->a, acc);
       if (s->release && !m->pinned[l * E + sel[k]]) s->release(s->ctx, l, sel[k]);
       float w = wsel[k] / wsum;
       for (int i = 0; i < D; i++) s->y[i] += w * acc[i];

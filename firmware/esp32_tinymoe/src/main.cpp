@@ -49,6 +49,7 @@ static const int MAX_NEW = 120;
 static const float TEMPERATURE = 0.7f;
 static const int TOP_K = 40;
 static const size_t PSRAM_RESERVE = 256 * 1024;
+static const size_t LORA_RESERVE = 2048 * 1024;     // up to rank 24 at 8 bits
 
 static MoeModel model;
 static MoeTok tok;
@@ -359,9 +360,16 @@ static uint32_t crc32(uint32_t c, const uint8_t *p, size_t n) {
   return ~c;
 }
 
-// The model's two files, a saved passage or question (pK.kv, pK.ids, pKqJ.kv, pKqJ.ids), or qa.txt.
+// The model's two files, a saved passage or question (pK.kv, pK.ids, pKqJ.kv, pKqJ.ids), qa.txt,
+// or a LoRA add-on (NAME.lora: letters, digits and _ only).
 static bool knownName(const char *n) {
   if (!strcmp(n, "experts.bin") || !strcmp(n, "embed.bin") || !strcmp(n, "qa.txt")) return true;
+  const char *dot = strrchr(n, '.');
+  if (dot && dot > n && !strcmp(dot, ".lora")) {
+    for (const char *c = n; c < dot; c++)
+      if (!isalnum((unsigned char)*c) && *c != '_') return false;
+    return dot - n <= 24;
+  }
   if (n[0] != 'p' || !isdigit((unsigned char)n[1])) return false;
   const char *e = n + 1;
   while (isdigit((unsigned char)*e)) e++;
@@ -937,6 +945,51 @@ static void uiTap(int x, int y) {
   M5.update();                                   // drop taps made while it was thinking
 }
 
+// ---- LoRA add-ons --------------------------------------------------------------------------
+// "lora NAME" reads NAME.lora from the card into PSRAM and runs the model with it; "lora off"
+// runs it without. One at a time; loading another frees the last.
+static MoeLora lora;
+static uint8_t *loraBuf;
+static char loraName[28];
+
+static void loraCmd(const char *name) {
+  waitIdle();
+  st.lora = nullptr;
+  if (loraBuf) { heap_caps_free(loraBuf); loraBuf = nullptr; }
+  loraName[0] = 0;
+  if (!strcmp(name, "off")) { Serial.println("LORA off"); return; }
+  char file[32], path[80];
+  snprintf(file, sizeof file, "%.24s.lora", name);
+  if (!knownName(file)) { Serial.println("err usage: lora NAME (letters, digits, _) or lora off"); return; }
+  snprintf(path, sizeof path, "%s/%s", sdDir, file);
+  uint32_t t0 = millis();
+  xSemaphoreTake(cardBus, portMAX_DELAY);
+  FILE *f = fopen(path, "rb");
+  size_t n = 0;
+  if (f) {
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    loraBuf = (uint8_t *)heap_caps_aligned_alloc(16, n, MALLOC_CAP_SPIRAM);
+    if (loraBuf && fread(loraBuf, 1, n, f) != n) { heap_caps_free(loraBuf); loraBuf = nullptr; }
+    fclose(f);
+  }
+  xSemaphoreGive(cardBus);
+  if (!f) { Serial.printf("err no %s on the card\n", file); return; }
+  if (!loraBuf) { Serial.printf("err couldn't read %s (%u bytes; PSRAM free %u KB)\n", file, (unsigned)n,
+                                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024)); return; }
+  if (moe_lora_load(&lora, &model, loraBuf) || n != moe_lora_bytes(&model, lora.rank)) {
+    heap_caps_free(loraBuf);
+    loraBuf = nullptr;
+    Serial.printf("err %s doesn't fit this model\n", file);
+    return;
+  }
+  st.lora = &lora;
+  snprintf(loraName, sizeof loraName, "%.24s", name);
+  Serial.printf("LORA %s: rank %d, scale %g, %u bytes, read in %u ms\n", name, lora.rank, lora.scale, (unsigned)n,
+                (unsigned)(millis() - t0));
+}
+
 // ---- start ---------------------------------------------------------------------------------
 static void *ps(size_t n) { return heap_caps_aligned_alloc(16, n, MALLOC_CAP_SPIRAM); }
 
@@ -997,7 +1050,9 @@ void setup() {
   st.matvec3 = timedQ3;                            // one guess a layer: simulated 4.8 s a token, two 5.2
   st.matvec2 = timedQ2;
   size_t freePs = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-  nBufs = (int)((freePs > PSRAM_RESERVE ? freePs - PSRAM_RESERVE : 0) / model.expert_bytes);
+  // A dense model's one expert a layer is pinned in flash, so leave room for a LoRA add-on.
+  size_t reserve = PSRAM_RESERVE + (model.n_experts == 1 ? LORA_RESERVE : 0);
+  nBufs = (int)((freePs > reserve ? freePs - reserve : 0) / model.expert_bytes);
   if (nBufs > MAX_BUFS) nBufs = MAX_BUFS;
   if (maxBufs > 0 && nBufs > maxBufs) nBufs = maxBufs;
   for (int i = 0; i < nBufs; i++) {
@@ -1047,6 +1102,7 @@ void loop() {
       if (sscanf(line + 4, "%d %d", &x, &y) == 2) uiTap(x, y);
       Serial.println("TAPPED");
     }
+    else if (!strncmp(line, "lora ", 5) && modelOk && sdOk) loraCmd(line + 5);
     else if (!strcmp(line, "index") && sdOk) { nShown = 0; if (loadIndex()) drawAnimals(); }   // reread qa.txt
     else if (!strncmp(line, "qaq ", 4) && modelOk) {   // "qaq K J": saved question J on passage K
       int k, j;

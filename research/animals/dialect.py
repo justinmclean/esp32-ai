@@ -11,8 +11,11 @@ from varcon_au.tsv, and hand-written everyday words):
 - FineWeb (--fineweb; general web text, mostly American), for spelling and everyday words in
   adult text: favourite, centre, organisation, biscuits, holiday, car park, petrol;
 - TinyStories (--stories; American children's stories), now optional: its changes are mostly
-  mum, mummy and lollies, and it has few of the adult words.
+  mum, mummy and lollies, and it has few of the adult words. --mum takes only its sentences
+  with Mom capitalised (Thanks, Mom), which FineWeb hardly has.
 Training pairs are capped at --per-word for each changed word, so no word swamps the rest.
+Keep pairs (--keep-pairs a batch; see KEEP) push the other way, where the US-looking word is
+right as it is: they agreed to license it, natural gas, fall asleep, Pearl Harbor.
 
 Training, by default (--loss pairs), is on each changed sentence in both forms. The add-on is
 pushed to find the Australian form's differing tokens (organise's "ise", mum) more likely than
@@ -86,11 +89,13 @@ WORDS = {
     "pacifier": "dummy", "popsicle": "icy pole", "popsicles": "icy poles", "french fries": "chips",
     "faucet": "tap", "mailbox": "letterbox", "mailman": "postman", "restroom": "toilet",
     "pickup truck": "ute", "grocery store": "supermarket", "the store": "the shop", "a store": "a shop",
+    # Errands are plural in Australia: go to the shops, at the shops.
+    "to the store": "to the shops", "at the store": "at the shops",
     "toy store": "toy shop", "candy store": "lolly shop", "in the fall": "in autumn", "this fall": "this autumn",
     "last fall": "last autumn", "every fall": "every autumn", "fall leaves": "autumn leaves",
 }
 SINGLE = {**SPELL, **{k: v for k, v in WORDS.items() if " " not in k}}
-PHRASE_RX = re.compile(r"\b(" + "|".join(sorted((k for k in WORDS if " " in k), key=len, reverse=True)) + r")\b", re.I)
+PHRASE_RX = re.compile(r"\b(" + "|".join(sorted((k for k in WORDS if " " in k), key=len, reverse=True)) + r")\b(?!['\u2019])", re.I)
 WORD_RX = re.compile(r"\b[A-Za-z]+\b")
 # A capitalised word mid-sentence is most likely a name (Cancer Center, Department of Labor) and
 # is left alone; these are the exceptions ("Love, Mom").
@@ -104,8 +109,109 @@ def _starts_sentence(text, i):
     return j == 0 or text[j - 1] in ".!?:\n"
 
 
+# Words whose Australian form depends on the sense, so VarCon and WORDS leave them alone; each is
+# swapped only where the words round it settle the sense.
+# tire/tyre: tire is also the verb (he tires easily), so only next to a wheel word.
+WHEEL = r"car|cars|bike|bikes|bicycle|truck|trucks|vehicle|wheel|wheels|flat|spare|front|rear|snow|winter|tread|pressure|rubber"
+# After a determiner or a word only a tyre takes it's the noun too: the tires, new tires, rotate the tires.
+TIRE_BY = (r"the|your|my|his|her|their|our|its|these|those|new|old|used|worn|bald|four|two|all-season|all-terrain|"
+           r"radial|tubeless|racing|knobby|replacement|replace|replaced|replacing|rotate|rotated|rotating|inflate|"
+           r"inflated|inflating|deflated")
+TIRE_RX = re.compile(rf"\b(?:(?:{WHEEL})(?:'s|s')?\s+(?:\w+\s+)?)(tires?)\b|\b(tires?)(?=\s+(?:pressure|tread|rotation|shop|iron|change|changes)\b)|"
+                     rf"\b(?:{TIRE_BY})\s+(tires?)\b|\b(tires?)(?=\s+(?:and|&)\s+(?:wheels|rims)\b)", re.I)
+# story/storey: only the floors of a building, after a number with a hyphen (a ten-story tower),
+# or a number next to a building word (a two story house, the hotel has 12 stories).
+NUM = (r"\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|"
+       r"sixty|hundred|multi|single|double|split|several|many|few")
+BLDG = (r"building|buildings|house|houses|home|homes|structure|structures|tower|towers|apartment|apartments|block|"
+        r"blocks|hotel|hotels|hospital|school|church|office|offices|mansion|townhouse|warehouse|garage|skyscraper")
+STOREY_RX = re.compile(rf"\b(?:{NUM})-(story|stories)\b|\b(?:{NUM})\s+(story|stories)(?=\s+(?:{BLDG}|tall|high)\b)|"
+                       rf"\b(stories)(?=\s+tall\b)|\b(?:{BLDG})\b(?:\s+\w+){{0,3}}?\s+(?:{NUM})\s+(story|stories)\b", re.I)
+# curb/kerb: curb is also the verb (curb spending) and a restraint (a curb on), so only the edge of
+# the road: after the, a, onto, off, along, and in curbside, curbstone.
+KERB_RX = re.compile(r"\b(?:the|a|onto|off|from|along|over)\s+(curbs?)\b(?!\s+(?:on|to)\b)|\b(curbside|curbstones?)\b|"
+                     r"\b(curbs?)(?=\s+(?:cut|cuts|ramp|ramps|appeal)\b)", re.I)
+# license/licence: Australians write license for the verb, licence for the noun; after a determiner
+# or a kind of licence it's the noun.
+LICENCE_RX = re.compile(r"\b(?:a|the|his|her|their|your|my|our|its|driver's|drivers|driving|learner's|fishing|"
+                        r"hunting|liquor|marriage|business|gun|pilot's|software|valid|suspended)\s+(licenses?)\b", re.I)
+# gas/petrol: gas is also natural gas, so only where it goes in a car.
+PETROL_RX = re.compile(r"\b(?:out of|tank of|gallons? of|fill(?:ed|ing|s)?(?: \w+){0,2}(?: up)? with|cheap|pumped|pumping)\s+(gas)\b|"
+                       r"\b(?<!natural )(?<!natural-)(?<!wholesale )(gas)(?=\s+(?:tank|tanks|prices?|pump|pumps|mileage|money|can|cans|gauge|guzzler|guzzlers)\b)", re.I)
+CONTEXT = [(TIRE_RX, {"tire": "tyre", "tires": "tyres"}), (LICENCE_RX, {"license": "licence", "licenses": "licences"}),
+           (PETROL_RX, {"gas": "petrol"}), (STOREY_RX, {"story": "storey", "stories": "storeys"}),
+           (KERB_RX, {"curb": "kerb", "curbs": "kerbs", "curbside": "kerbside", "curbstone": "kerbstone",
+                      "curbstones": "kerbstones"})]
+
+
+def like(au, w):
+    """au in w's case: COLOR to COLOUR, Mom to Mum."""
+    return au.upper() if len(w) > 1 and w.isupper() else au[0].upper() + au[1:] if w[0].isupper() else au
+
+
+def in_context(text):
+    """tire, license, gas, story and curb, where the words round them settle the sense."""
+    for rx, table in CONTEXT:
+        def sub(m):
+            g = next(i for i in range(1, rx.groups + 1) if m.group(i))
+            w = m.group(g)
+            if w[0].isupper() and not _starts_sentence(text_now, m.start(g)):
+                return m.group(0)  # a name: Driver License Center
+            s, e = m.start(g) - m.start(), m.end(g) - m.start()
+            return m.group(0)[:s] + like(table[w.lower()], w) + m.group(0)[e:]
+        text_now = text
+        text = rx.sub(sub, text)
+    return text
+
+
+# Words that look US but are right in Australian English as they are: the verb license, natural
+# gas, the verb fall, a short story. Training only on the conversions taught the add-on to swap
+# these too (they agreed to licence it), so it also gets keep pairs: an Australian sentence, and
+# the same sentence with one such word wrongly swapped, to prefer the sentence as it is.
+KEEP = [
+    (re.compile(r"\b(?:to|will|would|can|could|may|might|must|should|not|they|we|you|who)\s+(license)\b", re.I),
+     {"license": "licence"}),
+    (re.compile(r"\b(licensed|licensing)\b", re.I), {"licensed": "licenced", "licensing": "licencing"}),
+    (re.compile(r"\b(?:never|rarely|seldom|soon|quickly|easily|he|she|it)\s+(tires)\b|\b(tires)(?=\s+(?:of|easily|quickly)\b)", re.I),
+     {"tires": "tyres"}),
+    (re.compile(r"\b(?:natural|greenhouse|tear|nerve|noble|inert|toxic|poison|poisonous|methane|hydrogen|helium|"
+                r"dioxide|CO2|laughing|shale)\s+(gas)\b|\b(gas)(?=\s+(?:giant|giants|cloud|clouds|molecule|molecules|"
+                r"emissions|exchange|turbine|turbines|pipeline|pipelines|field|fields|reserves|bubbles|phase|leak|"
+                r"heating|stove|bill|bills|supply|company|industry)\b)", re.I), {"gas": "petrol"}),
+    (re.compile(r"\b(?:to|will|would|could|may|might|can|cannot|don't|didn't|not|never|often|they|we|you)\s+(fall)\b|"
+                r"\b(fall)(?=\s+(?:asleep|down|over|off|apart|into|in love|behind|short|silent|ill|prey|victim)\b)", re.I),
+     {"fall": "autumn"}),
+    (re.compile(r"\b(?:short|bedtime|love|news|cover|success|true|ghost|life|back|whole|same|long|funny|sad)\s+(story|stories)\b|"
+                r"\b(story|stories)(?=\s+(?:about|is|was|teller|tellers|telling|line|lines|book|books)\b)", re.I),
+     {"story": "storey", "stories": "storeys"}),
+    (re.compile(r"\b(?:to|will|would|could|can|must|should|help|helps|helped|helping)\s+(curb)\b|\b(curbing|curbed)\b", re.I),
+     {"curb": "kerb", "curbing": "kerbing", "curbed": "kerbed"}),
+]
+
+
+def keep_pairs(au):
+    """(wrongly swapped, as it is) for each word in an Australian sentence that looks US but is
+    right: the KEEP words, and capitalised words mid-sentence that spelling() leaves alone as
+    names (Pearl Harbor, Rockefeller Center)."""
+    out = []
+    for rx, table in KEEP:
+        for m in rx.finditer(au):
+            g = next(i for i in range(1, rx.groups + 1) if m.group(i))
+            w = m.group(g)
+            if w[0].isupper() and not _starts_sentence(au, m.start(g)):
+                continue
+            out.append(("rule", au[:m.start(g)] + like(table[w.lower()], w) + au[m.end(g):], au))
+    for m in WORD_RX.finditer(au):
+        w = m.group(0)
+        if (w[0].isupper() and w[1:].islower() and w.lower() in SINGLE and w.lower() not in ANY_CASE
+                and not _starts_sentence(au, m.start())):
+            out.append(("name", au[:m.start()] + like(SINGLE[w.lower()], w) + au[m.end():], au))
+    return out
+
+
 def spelling(text):
-    """US to Australian English: VarCon's spellings, then the everyday words."""
+    """US to Australian English: the words settled by context, VarCon's spellings, then the everyday words."""
+    text = in_context(text)
     def swap(m, table):
         w = m.group(0)
         au = table.get(w.lower())
@@ -190,8 +296,13 @@ def load_fineweb(path, n):
 def changed_words(us, au):
     """The Australian words a conversion put in: [favourite], [car, park]."""
     a, b = re.findall(r"[A-Za-z]+", us), re.findall(r"[A-Za-z]+", au)
-    return [w.lower() for t, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    return [balance_key(w) for t, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
             if t != "equal" for w in b[j1:j2]]
+
+
+def balance_key(w):
+    """Mum capitalised (Thanks, Mum) counts apart from mum, or the common lowercase one fills its cap."""
+    return w if w in ("Mum", "Mums", "Mummy") else w.lower()
 
 
 def balance(ps, cap, rnd):
@@ -250,6 +361,12 @@ def main():
     ap.add_argument("--stories", default=None, help="TinyStoriesV2-GPT4-valid.txt")
     ap.add_argument("--n-stories", type=int, default=30000)
     ap.add_argument("--fineweb", default=None, help="a FineWeb sample parquet file (sample/10BT/000_00000.parquet)")
+    ap.add_argument("--mum", default=None,
+                    help="TinyStoriesV2-GPT4-valid.txt: its sentences speaking to Mom (Thanks, Mom), which "
+                         "FineWeb hardly has, up to --per-word of them")
+    ap.add_argument("--keep-pairs", type=int, default=2,
+                    help="keep pairs (see KEEP) in each batch of 16; 0 for none")
+    ap.add_argument("--name-share", type=float, default=0.2, help="names' share of the keep pairs")
     ap.add_argument("--n-fineweb", type=int, default=40000, help="US documents the conversion changes")
     ap.add_argument("--per-word", type=int, default=200,
                     help="training pairs a changed word can be in, so the common ones don't swamp the rest")
@@ -286,32 +403,56 @@ def main():
         sources["fineweb"] = load_fineweb(args.fineweb, args.n_fineweb)
     names = list(sources)
     pairs, same, train, tpairs, tsame = {}, [], {}, {}, []
+    kps, hkps = {"rule": [], "name": []}, {"rule": [], "name": []}   # keep pairs, training and held out
     for name, docs in sources.items():
         train[name] = [au for k, us, au in docs if not held(k)]
         ps, tps = [], []
         for k, us, au in docs:
             if not held(k):
                 for a, b in ((x, spelling(x)) for x in sentences(us)):
+                    for kind, bad, good in keep_pairs(b):
+                        kps[kind].append((bad, good))
                     if a != b:
                         tps.append((a, b))
                     elif len(tsame) < 50000 and rnd.random() < 0.1:
                         tsame.append(a)
                 continue
             for a, b in ((x, spelling(x)) for x in sentences(us)):
+                for kind, bad, good in keep_pairs(b):
+                    hkps[kind].append((bad, good))
                 if a != b:
                     ps.append((a, b))
                 elif len(same) < 10000:
                     same.append(a)
         rnd.shuffle(ps)
         pairs[name] = ps[:args.n_eval]
+        if args.mum and name == names[-1]:
+            mum = [(a, spelling(a)) for t in open(args.mum, encoding="utf-8").read().split("<|endoftext|>")
+                   for a in sentences(t.strip()) if re.search(r",\s*Mom(my)?\b|\bMom(my)?\s*[,!?]", a)]
+            rnd.shuffle(mum)
+            tps += mum[:args.per_word]
+            print(f"{min(len(mum), args.per_word):,} sentences speaking to Mom, from {args.mum}", flush=True)
         tpairs[name] = balance(tps, args.per_word, rnd)
         print(f"{name}: {len(tps):,} changed training sentences, {len(tpairs[name]):,} after capping each "
               f"word at {args.per_word}", flush=True)
     pairs["hand"] = [(s.format(a), s.format(b)) for s, a, b in HAND]
+    if args.keep_pairs:
+        # Names are many (every Center, Labor, Harbor) and all keep a US spelling: at three-quarters of
+        # the keep pairs they taught -ize is right in general (realize, organization), so they're held
+        # to --name-share of them.
+        rule = balance(kps["rule"], args.per_word, rnd)
+        name = balance(kps["name"], args.per_word // 4, rnd)
+        tpairs["keep"] = rule + name[:int(len(rule) * args.name_share / (1 - args.name_share))]
+        hk = balance(hkps["rule"], 40, rnd)[:2 * args.n_eval // 3]
+        pairs["keep"] = hk + balance(hkps["name"], 10, rnd)[:args.n_eval - len(hk)]
+        print(f"keep pairs: {len(kps['rule']):,} rule and {len(kps['name']):,} name, {len(tpairs['keep']):,} after "
+              f"capping; {len(pairs['keep'])} held out", flush=True)
+        for a, b in tpairs["keep"][:3]:
+            print(f"  wrong: {a}\n  right: {b}")
     rnd.shuffle(same)
     same = same[:args.n_eval]
     wiki = [s for s in sentences(open(args.wiki, encoding="utf-8").read()) if spelling(s) == s]
-    rnd.shuffle(wiki)
+    random.Random(1).shuffle(wiki)  # its own seed, so every run is scored on the same wiki sentences
     wiki = wiki[:args.n_eval]
     print(", ".join(f"{n} {len(d)} documents ({sum(us != au for k, us, au in d)} changed)" for n, d in sources.items()) +
           "; held-out pairs: " + ", ".join(f"{k} {len(v)}" for k, v in pairs.items()), flush=True)
@@ -372,8 +513,11 @@ def main():
             lg = net.forward(x[:, :-1])
             loss = F.cross_entropy(lg.transpose(1, 2), x[:, 1:])
         if not args.plain:
-            # A quarter unchanged sentences; the rest changed ones, the sources in turn.
-            got = [rnd.choice(keep_rows) if i % 4 == 3 else rnd.choice(rows[names[i % len(names)]])
+            # A quarter unchanged sentences, --keep-pairs keep pairs in their place; the rest changed
+            # ones, the sources in turn.
+            nk = args.keep_pairs if "keep" in rows else 0
+            got = [rnd.choice(rows["keep"]) if i % 4 == 3 and i // 4 >= args.batch // 4 - nk else
+                   rnd.choice(keep_rows) if i % 4 == 3 else rnd.choice(rows[names[i % len(names)]])
                    for i in range(args.batch)]
         if not args.plain and args.loss == "pairs":
             # Both forms of each changed sentence: Australian rows first, then the US ones.

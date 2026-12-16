@@ -990,6 +990,68 @@ static void loraCmd(const char *name) {
                 (unsigned)(millis() - t0));
 }
 
+// ---- Scoring -------------------------------------------------------------------------------
+// "score P1 P2 ... | A1 A2 ... | B1 B2 ...": token ids (no <s>; it's added), a prompt then one or
+// more continuations. Prints "SCORE a b ...", each continuation's summed log-probability after
+// the prompt, as research/animals/dialect_choice.py scores a word. It uses the full output head,
+// not the low-rank one, so every token's probability is exact.
+static float *scoreFirst;                     // the prompt's next-token scores, kept for each continuation
+
+static void fullHead() {
+  moe_rms(st.h, st.x, model.final_norm, model.dim, model.eps);
+  st.matvec(model.head, model.vocab, model.dim, st.h, st.logits);
+}
+
+static double logProb(const float *lg, int t) {
+  float mx = lg[0];
+  for (int v = 1; v < model.vocab; v++) mx = fmaxf(mx, lg[v]);
+  double s = 0;
+  for (int v = 0; v < model.vocab; v++) s += exp((double)(lg[v] - mx));
+  return (double)(lg[t] - mx) - log(s);
+}
+
+static void scoreCmd(char *p) {
+  static int ids[CTX];
+  int n = 0, starts[9], ng = 0;               // starts[g]: where group g begins in ids
+  starts[ng++] = 0;
+  for (char *t = strtok(p, " "); t; t = strtok(nullptr, " ")) {
+    if (!strcmp(t, "|")) { if (ng == 9) break; starts[ng++] = n; continue; }
+    if (n == CTX) break;
+    int id = atoi(t);
+    if (id < 0 || id >= model.vocab) { Serial.println("err token out of range"); return; }
+    ids[n++] = id;
+  }
+  int np = starts[1 < ng ? 1 : 0];
+  if (ng < 2 || np < 1) { Serial.println("err usage: score PROMPT IDS | IDS [| IDS ...]"); return; }
+  if (!scoreFirst) scoreFirst = (float *)heap_caps_malloc(model.vocab * sizeof(float), MALLOC_CAP_SPIRAM);
+  if (!scoreFirst) { Serial.println("err no PSRAM for scoring"); return; }
+  for (int g = 1; g < ng; g++) {
+    int len = (g + 1 < ng ? starts[g + 1] : n) - starts[g];
+    if (len < 1 || np + len + 1 > CTX) { Serial.println("err empty or too long"); return; }
+  }
+  int64_t t0 = esp_timer_get_time();
+  int pos = 0;
+  moe_forward_ex(&model, &st, model.bos, pos++, 0);
+  for (int i = 0; i < np - 1; i++) moe_forward_ex(&model, &st, ids[i], pos++, 0);
+  moe_forward_ex(&model, &st, ids[np - 1], pos++, 0);
+  fullHead();
+  memcpy(scoreFirst, st.logits, model.vocab * sizeof(float));
+  Serial.print("SCORE");
+  for (int g = 1; g < ng; g++) {
+    const int *c = ids + starts[g];
+    int len = (g + 1 < ng ? starts[g + 1] : n) - starts[g];
+    double lp = logProb(scoreFirst, c[0]);
+    for (int j = 1; j < len; j++) {           // each continuation starts at the same position
+      moe_forward_ex(&model, &st, c[j - 1], pos + j - 1, 0);
+      fullHead();
+      lp += logProb(st.logits, c[j]);
+    }
+    Serial.printf(" %.4f", lp);
+  }
+  waitIdle();
+  Serial.printf(" in %.1f s\n", (esp_timer_get_time() - t0) / 1e6);
+}
+
 // ---- start ---------------------------------------------------------------------------------
 static void *ps(size_t n) { return heap_caps_aligned_alloc(16, n, MALLOC_CAP_SPIRAM); }
 
@@ -1074,7 +1136,7 @@ void setup() {
 }
 
 void loop() {
-  static char line[512];
+  static char line[2048];
   static int len;
   while (Serial.available()) {
     char c = Serial.read();
@@ -1103,6 +1165,10 @@ void loop() {
       Serial.println("TAPPED");
     }
     else if (!strncmp(line, "lora ", 5) && modelOk && sdOk) loraCmd(line + 5);
+    else if (!strncmp(line, "score ", 6) && modelOk) {
+      if (!filesOk && !openSdFiles()) status("SD card: no model files");
+      else scoreCmd(line + 6);
+    }
     else if (!strcmp(line, "index") && sdOk) { nShown = 0; if (loadIndex()) drawAnimals(); }   // reread qa.txt
     else if (!strncmp(line, "qaq ", 4) && modelOk) {   // "qaq K J": saved question J on passage K
       int k, j;

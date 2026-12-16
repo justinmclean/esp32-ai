@@ -50,8 +50,12 @@
 <script>
 "use strict";
 const params = new URLSearchParams(location.search);
-const MODEL = params.get("model") || "https://huggingface.co/jmclean/esp32-word-predictor/resolve/main/words.bin";
-const GOLDEN = params.get("golden") || "https://huggingface.co/jmclean/esp32-word-predictor/resolve/main/golden.txt";
+// The model comes from this Space (words.bin.b64, the model repo's words.bin as base64
+// text, which the Space serves itself), else from the model repo through Hugging Face's
+// file servers, which some places get an HTTP 502 from.
+const BASE = "https://huggingface.co/jmclean/esp32-word-predictor/resolve/main/";
+const MODEL = params.get("model");
+const GOLDEN = params.get("golden");
 const K = 5, NAME_LETTERS = 2;
 
 // ---- the model: words.bin as tools/export.py writes it ----------------------------------
@@ -230,7 +234,9 @@ document.addEventListener("keydown", e => {
 
 // The same check as the board: the top five after each sentence start in golden.txt.
 async function check() {
-  const lines = (await (await fetch(GOLDEN)).text()).trim().split("\n");
+  const text = GOLDEN ? await get(GOLDEN, r => r.text())
+    : await get("golden.txt", r => r.text()).catch(() => get(BASE + "golden.txt", r => r.text()));
+  const lines = text.trim().split("\n");
   let same = 0, out = [];
   for (const l of lines) {
     const [start, want] = l.split("|");
@@ -244,8 +250,30 @@ async function check() {
   return same === lines.length;
 }
 
+// Hugging Face's download server sometimes answers 502 for a moment: try again a few times.
+async function get(url, read) {
+  for (let i = 0; ; i++) {
+    try {
+      const r = await fetch(url);
+      if (r.ok) return await read(r);
+      if (i >= 3 || r.status < 500) throw new Error(`HTTP ${r.status}`);
+    } catch (e) {
+      if (i >= 3 || /HTTP 4/.test(e.message)) throw e;
+    }
+    $("status").textContent = "Loading the model… (trying again)";
+    await new Promise(res => setTimeout(res, 1000 * (i + 1)));
+  }
+}
+
+function unbase64(t) {
+  const s = atob(t.replace(/\s/g, "")), b = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+  return b.buffer;
+}
+
 buildKeys();
-fetch(MODEL).then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.arrayBuffer(); })
+(MODEL ? get(MODEL, r => r.arrayBuffer())
+  : get("words.bin.b64", r => r.text()).then(unbase64).catch(() => get(BASE + "words.bin", r => r.arrayBuffer())))
   .then(async buf => {
     load(buf); ready = true; restart(); render();
     if (params.has("check")) await check();

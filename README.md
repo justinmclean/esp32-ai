@@ -170,7 +170,7 @@ what is left out and how it runs is in
 - [Barista](https://huggingface.co/slvDev/esp32-ai-barista) - espresso question answering
 - [TinyStories](https://huggingface.co/slvDev/esp32-ai-tinystories) - story generation
 - [Fly](https://huggingface.co/slvDev/esp32-ai-fly) - fruit fly connectome escaping a spider
-- [Word predictor](https://huggingface.co/jmclean/esp32-word-predictor) - next-word suggestions for a touchscreen keyboard (`firmware/esp32_wordpred`)
+- [Word predictor](https://huggingface.co/jmclean/esp32-word-predictor) - next-word suggestions for a touchscreen keyboard (`firmware/esp32_wordpred`); [try it in your browser](https://huggingface.co/spaces/jmclean/esp32-word-predictor-demo)
 
 ## Commands
 

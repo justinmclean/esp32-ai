@@ -1,6 +1,6 @@
 // A typing keyboard on the CoreS3's touchscreen with a bar of five next-word suggestions. The
 // suggestions come from a small word model (an LSTM over whole words, trained on everyday
-// conversation), loaded from the SD card into PSRAM: /wordpred/words.bin, written by
+// conversation), loaded from the SD card into PSRAM: /models/wordpred/words.bin, written by
 // tools/export.py. Typing letters narrows the suggestions to words starting with them.
 //
 // Serial (115200): "next WORDS" prints the top five words after WORDS and the time taken;
@@ -18,7 +18,7 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 
-static const char *sdDir = "/sd/wordpred";
+static const char *sdDir = "/sd/models/wordpred";
 static const int K = 5;                      // suggestions in the bar
 
 // ---- the model -----------------------------------------------------------------------------
@@ -28,6 +28,8 @@ static Mat emb, wih, whh, proj;
 static float *bih, *bhh, *projB, *outB;
 static char *wordBuf;
 static std::vector<const char *> words;
+static std::vector<bool> isName;             // shown only once NAME_LETTERS of it are typed
+static const size_t NAME_LETTERS = 2;
 static bool modelOk = false;
 
 static void *psram(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM); }
@@ -40,6 +42,7 @@ static void freeModel() {
   bih = bhh = projB = outB = nullptr;
   wordBuf = nullptr;
   words.clear();
+  isName.clear();
   modelOk = false;
 }
 
@@ -64,13 +67,18 @@ static bool loadModel(char *why, size_t whyLen) {
   if (!f) { snprintf(why, whyLen, "No %s: run tools/sd_upload.py", path + 3); return false; }
   char magic[4];
   int32_t hdr[3], nb;
-  bool ok = fread(magic, 1, 4, f) == 4 && !memcmp(magic, "WPM1", 4) && fread(hdr, 4, 3, f) == 3 &&
+  bool ok = fread(magic, 1, 4, f) == 4 && (!memcmp(magic, "WPM1", 4) || !memcmp(magic, "WPM2", 4)) && fread(hdr, 4, 3, f) == 3 &&
             fread(&nb, 4, 1, f) == 1;
   if (ok) {
     V = hdr[0]; E = hdr[1]; H = hdr[2]; N = V + 2; BOS = V; UNK = V + 1;
     wordBuf = (char *)psram(nb);
     ok = wordBuf && fread(wordBuf, 1, nb, f) == (size_t)nb;
-    for (int i = 0, n = 0; ok && i < nb && n < V; n++) { words.push_back(wordBuf + i); i += strlen(wordBuf + i) + 1; }
+    for (int i = 0, n = 0; ok && i < nb && n < V; n++) {
+      char *w = wordBuf + i;
+      i += strlen(w) + 1;
+      isName.push_back(*w == 1);                   // WPM2: a name starts with a 0x01 byte
+      words.push_back(*w == 1 ? w + 1 : w);
+    }
     ok = ok && (int)words.size() == V;
   }
   ok = ok && readMat(f, emb, N, E) && readMat(f, wih, 4 * H, E) && readMat(f, whh, 4 * H, H) &&
@@ -133,6 +141,7 @@ static int best(const std::string &prefix, int *out) {
   int n = 0;
   for (int v = 0; v < V; v++) {
     if (!words[v][0] || strncmp(words[v], prefix.c_str(), prefix.size())) continue;   // "": hidden
+    if (isName[v] && prefix.size() < NAME_LETTERS) continue;
     int j = n < K ? n++ : K;
     if (j == K) { if (scores[v] <= scores[out[K - 1]]) continue; j = K - 1; }
     while (j > 0 && scores[out[j - 1]] < scores[v]) { out[j] = out[j - 1]; j--; }
@@ -340,6 +349,7 @@ static void put(const char *args) {
   unsigned long size, want;
   if (sscanf(args, "%31s %lu %lx", name, &size, &want) != 3 || strcmp(name, "words.bin")) { Serial.println("err usage"); return; }
   freeModel();
+  mkdir("/sd/models", 0777);
   mkdir(sdDir, 0777);
   char path[64], tmp[72], crcPath[72];
   snprintf(path, sizeof path, "%s/%s", sdDir, name);

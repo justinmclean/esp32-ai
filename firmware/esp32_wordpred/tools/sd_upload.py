@@ -3,7 +3,7 @@ never has to come out. The board must be running the esp32_wordpred app.
 
     python -I tools/sd_upload.py [--port /dev/cu.usbmodem1101] [--force] [--src DIR] [--names ...]
 
-The board writes it to /wordpred on the card and loads it.
+The board writes it to /models/wordpred on the card and loads it.
 
 Sends artifacts/wordpred/board/words.bin 64 KB at a time, each acknowledged,
 and checks a CRC-32 at the end. A file already on the card with the same size and CRC is

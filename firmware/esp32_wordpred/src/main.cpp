@@ -31,6 +31,7 @@ static std::vector<const char *> words;
 static std::vector<bool> isName;             // shown only once NAME_LETTERS of it are typed
 static const size_t NAME_LETTERS = 2;
 static bool modelOk = false;
+static bool simd = false;                    // S3 vector kernels, on once they match plain C
 
 static void *psram(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM); }
 
@@ -43,13 +44,13 @@ static void freeModel() {
   wordBuf = nullptr;
   words.clear();
   isName.clear();
-  modelOk = false;
+  modelOk = simd = false;
 }
 
 static bool readMat(FILE *f, Mat &m, int rows, int cols) {
   m.rows = rows; m.cols = cols;
   m.scale = (float *)psram(rows * 4);
-  m.q = (int8_t *)psram((size_t)rows * cols);
+  m.q = (int8_t *)heap_caps_aligned_alloc(16, (size_t)rows * cols, MALLOC_CAP_SPIRAM);   // for the vector loads
   return m.scale && m.q && fread(m.scale, 4, rows, f) == (size_t)rows &&
          fread(m.q, 1, (size_t)rows * cols, f) == (size_t)rows * cols;
 }
@@ -100,6 +101,47 @@ static void matvec(const Mat &m, const float *x, float *out, int r0, int r1) {
   }
 }
 
+// ---- the S3's vector instructions (wp_dot.S) -----------------------------------------------
+// They multiply int8 by int8, so the input to each matrix is rounded to int8 too, with one
+// scale for the vector. An embedding row is int8 already, so the LSTM's input is exact; its
+// running summary h and the scoring vector are rounded. On the Mac that changed none of the
+// golden.txt suggestions and none of the taps saved. Only for E = 96 and H = 256.
+extern "C" {
+void wp_dot96_s8(const int8_t *w, const int8_t *x, int32_t *out, uint32_t rows);
+void wp_dot256_s8(const int8_t *w, const int8_t *x, int32_t *out, uint32_t rows);
+}
+static int8_t xq[256] __attribute__((aligned(16)));
+static int32_t acc[10240];                   // one sum per row; the most rows is V
+
+static float quant8(const float *x, int n) {   // x ~ xq * scale
+  float m = 1e-12f;
+  for (int k = 0; k < n; k++) m = fmaxf(m, fabsf(x[k]));
+  float s = m / 127.f, inv = 1.f / s;
+  for (int k = 0; k < n; k++) xq[k] = (int8_t)lrintf(x[k] * inv);
+  return s;
+}
+
+static void dots(const Mat &m, const int8_t *x, int32_t *out, int rows) {
+  if (m.cols == 96) wp_dot96_s8(m.q, x, out, rows); else wp_dot256_s8(m.q, x, out, rows);
+}
+
+// The kernels against plain C on every row of each matrix they're used on.
+static bool simdCheck() {
+  if (E != 96 || H != 256 || V > (int)(sizeof acc / sizeof acc[0])) return false;
+  for (int k = 0; k < 256; k++) xq[k] = (int8_t)((k * 37 + 11) % 255 - 127);
+  const Mat *ms[] = {&emb, &wih, &whh};
+  for (const Mat *m : ms) {
+    int rows = m == &emb ? V : m->rows;
+    dots(*m, xq, acc, rows);
+    for (int r = 0; r < rows; r++) {
+      int32_t s = 0;
+      for (int k = 0; k < m->cols; k++) s += m->q[(size_t)r * m->cols + k] * xq[k];
+      if (s != acc[r]) { Serial.printf("SIMD mismatch: row %d of a %d-wide matrix\n", r, m->cols); return false; }
+    }
+  }
+  return true;
+}
+
 static inline float sigm(float x) { return 1.f / (1.f + expf(-x)); }
 
 struct State { std::vector<float> h, c; };
@@ -109,9 +151,17 @@ static State fresh() { return State{std::vector<float>(H, 0.f), std::vector<floa
 static void step(State &st, int w) {
   static std::vector<float> x, g, g2;
   x.resize(E); g.resize(4 * H); g2.resize(4 * H);
-  for (int k = 0; k < E; k++) x[k] = emb.q[(size_t)w * E + k] * emb.scale[w];
-  matvec(wih, x.data(), g.data(), 0, 4 * H);
-  matvec(whh, st.h.data(), g2.data(), 0, 4 * H);
+  if (simd) {
+    wp_dot96_s8(wih.q, emb.q + (size_t)w * E, acc, 4 * H);          // the word's row: exact
+    for (int j = 0; j < 4 * H; j++) g[j] = acc[j] * wih.scale[j] * emb.scale[w];
+    float hs = quant8(st.h.data(), H);
+    wp_dot256_s8(whh.q, xq, acc, 4 * H);
+    for (int j = 0; j < 4 * H; j++) g2[j] = acc[j] * whh.scale[j] * hs;
+  } else {
+    for (int k = 0; k < E; k++) x[k] = emb.q[(size_t)w * E + k] * emb.scale[w];
+    matvec(wih, x.data(), g.data(), 0, 4 * H);
+    matvec(whh, st.h.data(), g2.data(), 0, 4 * H);
+  }
   for (int j = 0; j < 4 * H; j++) g[j] += g2[j] + bih[j] + bhh[j];
   for (int j = 0; j < H; j++) {
     float i = sigm(g[j]), f = sigm(g[H + j]), c = tanhf(g[2 * H + j]), o = sigm(g[3 * H + j]);
@@ -127,6 +177,12 @@ static void score(const State &st) {
   z.resize(E); scores.resize(V);
   matvec(proj, st.h.data(), z.data(), 0, E);
   for (int k = 0; k < E; k++) z[k] += projB[k];
+  if (simd) {
+    float zs = quant8(z.data(), E);
+    wp_dot96_s8(emb.q, xq, acc, V);
+    for (int v = 0; v < V; v++) scores[v] = acc[v] * emb.scale[v] * zs + outB[v];
+    return;
+  }
   matvec(emb, z.data(), scores.data(), 0, V);
   for (int v = 0; v < V; v++) scores[v] += outB[v];
 }
@@ -406,7 +462,10 @@ static void start() {
   char why[96];
   int64_t t0 = esp_timer_get_time();
   if (!loadModel(why, sizeof why)) { status("%s", why); return; }
-  status("%d words, loaded in %.1f s", V, (esp_timer_get_time() - t0) / 1e6);
+  float secs = (esp_timer_get_time() - t0) / 1e6;
+  simd = simdCheck();
+  Serial.printf("SIMD %s\n", simd ? "on" : "off");
+  status("%d words, loaded in %.1f s", V, secs);
   text.clear();
   st = fresh(); feed(BOS);
   redraw();
@@ -430,6 +489,36 @@ static void nextCmd(const char *args) {
   for (int i = 0; i < m; i++) Serial.printf("%s%s", i ? " " : "", words[top[i]]);
   Serial.printf("|step %.1f ms, score %.1f ms\n", (t1 - t0) / 1000.0 / n, (t2 - t1) / 1000.0);
   scores = saved; st = keep;
+}
+
+// "bench": is the vector unit waiting on PSRAM? Times plain C and the vector kernel over the
+// same 64 KB of w_ih rows, in PSRAM (bigger than the 32 KB cache, so it misses every
+// pass) and in an internal RAM copy.
+static void benchCmd() {
+  const int rows = 682, n = rows * 96, reps = 20;   // 65,472 bytes of w_ih
+  int8_t *in = (int8_t *)heap_caps_aligned_alloc(16, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!in) { Serial.println("BENCH no internal RAM"); return; }
+  memcpy(in, wih.q, n);
+  for (int k = 0; k < 96; k++) xq[k] = (int8_t)((k * 37 + 11) % 255 - 127);
+  const int8_t *src[2] = {wih.q, in};
+  const char *where[2] = {"PSRAM", "internal"};
+  for (int m = 0; m < 2; m++) {
+    int64_t t0 = esp_timer_get_time();
+    for (int i = 0; i < reps; i++)
+      for (int r = 0; r < rows; r++) {
+        const int8_t *q = src[m] + (size_t)r * 96;
+        int32_t s = 0;
+        for (int k = 0; k < 96; k++) s += q[k] * xq[k];
+        acc[r] = s;
+      }
+    int64_t t1 = esp_timer_get_time();
+    for (int i = 0; i < reps; i++) wp_dot96_s8(src[m], xq, acc, rows);
+    int64_t t2 = esp_timer_get_time();
+    double c = (t1 - t0) / (double)reps, v = (t2 - t1) / (double)reps;
+    Serial.printf("BENCH %s: C %.0f us (%.1f MB/s), SIMD %.0f us (%.1f MB/s), %.1fx\n",
+                  where[m], c, n / c, v, n / v, c / v);
+  }
+  heap_caps_free(in);
 }
 
 void setup() {
@@ -458,6 +547,12 @@ void loop() {
     line[n] = 0; n = 0;
     if (!strncmp(line, "put ", 4)) {
       if (sdOk) { put(line + 4); start(); } else Serial.println("err no card");
+    } else if (!strncmp(line, "simd ", 5) && modelOk) {  // "simd on" / "simd off", to compare speeds
+      simd = !strcmp(line + 5, "on") && simdCheck();
+      rebuild();
+      Serial.printf("SIMD %s\n", simd ? "on" : "off");
+    } else if (!strcmp(line, "bench") && modelOk) {
+      benchCmd();
     } else if (!strcmp(line, "info")) {
       Serial.printf("INFO screen %dx%d rotation %d\n", (int)M5.Display.width(), (int)M5.Display.height(), (int)M5.Display.getRotation());
     } else if (!strcmp(line, "stat")) {

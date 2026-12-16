@@ -217,6 +217,8 @@ def spelling(text):
         au = table.get(w.lower())
         if au is None:
             return w
+        if w.lower() in ANY_CASE and w not in (w.lower(), w.capitalize()):
+            return w  # MoM (month over month), MOMS: not mother
         if w[0].isupper() and w.lower() not in ANY_CASE and not _starts_sentence(text_now, m.start()):
             return w
         if len(w) > 1 and w.isupper():
@@ -373,7 +375,8 @@ def main():
     ap.add_argument("--wiki", default="artifacts/tinymoe/wiki.txt")
     ap.add_argument("--base", default="hf_dense_w1_10k")
     ap.add_argument("--rank", type=int, default=8)
-    ap.add_argument("--steps", type=int, default=2000)
+    ap.add_argument("--steps", type=int, default=0,
+                    help="0: one pass over the changed sentences (with --plain, give a number)")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--seq", type=int, default=128, help="with --plain: tokens a row")
     ap.add_argument("--plain", action="store_true", help="train on the running text, not the changed words")
@@ -473,7 +476,8 @@ def main():
 
         def pair_row(us, au):
             """The Australian ids and which of them differ from the US version, then the same
-            for the US ids."""
+            for the US ids. The token after each change counts as differing too: after "petrol" the
+            base model doesn't expect "station", and holding it to the base would keep it that way."""
             a, b = enc(us), enc(au)
             ca, cb = [False] * len(a), [False] * len(b)
             for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
@@ -482,12 +486,28 @@ def main():
                         ca[i] = True
                     for j in range(j1, j2):
                         cb[j] = True
+                    if i2 < len(a) and j2 < len(b):
+                        ca[i2] = cb[j2] = True
             return b, cb, a, ca
         fits = lambda r: len(r[0]) <= args.pad and (r[2] is None or len(r[2]) <= args.pad)
         rows = {n: [r for r in (pair_row(a, b) for a, b in ps) if fits(r)] for n, ps in tpairs.items()}
         keep_rows = [r for r in ((e, [False] * len(e), None, None) for e in map(enc, tsame)) if fits(r)]
         print("training sentences: " + ", ".join(f"{n} {len(v):,} changed" for n, v in rows.items()) +
               f", {len(keep_rows):,} unchanged", flush=True)
+        # The changed sentences of every source in one pool, walked in a shuffled order: taking the
+        # sources in turn gave the 756 animal sentences twice the slots of 229,000 FineWeb ones, so
+        # the animals were memorised and most of FineWeb never seen.
+        pool = [r for n in names for r in rows[n]]
+
+        def walk(xs):
+            while True:
+                rnd.shuffle(xs)
+                yield from xs
+        changed = walk(pool)
+        n_changed = args.batch - args.batch // 4
+        if args.steps == 0:
+            args.steps = math.ceil(len(pool) / n_changed)
+        print(f"{args.steps:,} steps: each changed sentence seen {args.steps * n_changed / len(pool):.1f} times", flush=True)
         base = DenseNet(W, cfg, board=True)
 
     A, B = make_lora(W, cfg, args.rank)
@@ -514,10 +534,10 @@ def main():
             loss = F.cross_entropy(lg.transpose(1, 2), x[:, 1:])
         if not args.plain:
             # A quarter unchanged sentences, --keep-pairs keep pairs in their place; the rest changed
-            # ones, the sources in turn.
+            # ones, from the pool.
             nk = args.keep_pairs if "keep" in rows else 0
             got = [rnd.choice(rows["keep"]) if i % 4 == 3 and i // 4 >= args.batch // 4 - nk else
-                   rnd.choice(keep_rows) if i % 4 == 3 else rnd.choice(rows[names[i % len(names)]])
+                   rnd.choice(keep_rows) if i % 4 == 3 else next(changed)
                    for i in range(args.batch)]
         if not args.plain and args.loss == "pairs":
             # Both forms of each changed sentence: Australian rows first, then the US ones.

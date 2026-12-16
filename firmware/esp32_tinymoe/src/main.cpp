@@ -38,10 +38,11 @@ int64_t moe_attn_core_us, moe_head_extra_us;
 
 static const char *DEMO = "The best way to learn a new language is";
 // Optional, at byte 768 of core.bin (research/cardmoe/board_export.py writes it): "OPTS", a cap
-// on the PSRAM expert buffers (0: none), the card folder and the demo prompt.
+// on the PSRAM expert buffers (0: none), the card folder and the demo prompt. Every model's
+// folder is inside /models on the card, so the card's top level isn't one folder per model.
 static const int OPTS = 768;
 static int maxBufs = 0;
-static char sdDir[40] = "/sd/tinymoe";
+static char sdDir[48] = "/sd/models/tinymoe";
 static char demo[128];
 static const int CTX = 160;                 // attention cache length (tokens): room for one
                                             // more cached expert than 256 would leave
@@ -387,6 +388,7 @@ static void put(const char *args) {
   if (embedFd >= 0) { close(embedFd); embedFd = -1; }
   filesOk = false;
   for (int i = 0; i < nBufs; i++) { bufs[i].state = EMPTY; bufs[i].key = -1; }
+  mkdir("/sd/models", 0777);
   mkdir(sdDir, 0777);
   char path[64], tmp[72], crcPath[72];
   snprintf(path, sizeof path, "%s/%s", sdDir, name);
@@ -1074,7 +1076,9 @@ void setup() {
     const uint8_t *o = (const uint8_t *)base + OPTS;
     if (!memcmp(o, "OPTS", 4)) {
       maxBufs = (int)moe_u32(o + 4);
-      snprintf(sdDir, sizeof sdDir, "/sd/%.31s", (const char *)o + 8);
+      const char *dir = (const char *)o + 8;
+      if (*dir == '/') dir++;                     // some core.bin files name it "/tinymoe-qa"
+      snprintf(sdDir, sizeof sdDir, "/sd/models/%.31s", dir);
       snprintf(demo, sizeof demo, "%.127s", (const char *)o + 40);
     }
   }

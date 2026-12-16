@@ -174,7 +174,7 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--pinned", type=int, default=-1, help="experts kept in flash (default all)")
     ap.add_argument("--bufs", type=int, default=0, help="cap on PSRAM expert buffers (0: as many as fit)")
-    ap.add_argument("--sd-dir", default=None, help="folder on the card (default cm-<arm>)")
+    ap.add_argument("--sd-dir", default=None, help="folder in /models on the card (default cm-<arm>)")
     a = ap.parse_args()
 
     ck = torch.load(a.ckpt, map_location="cpu", weights_only=False)
@@ -318,7 +318,7 @@ def main():
     uses = sum(use[k] for k in kept) / sum(use.values())
     print(f"{cfg.arm}: core.bin {len(core.b):,} bytes; {len(pinned)} of {L * E} layer experts pinned "
           f"({len(set(o for _, o, _ in pinned))} stored), {uses:.0%} of expert uses; PSRAM buffers "
-          f"{a.bufs or 'as many as fit'}; card folder /{sd_dir}")
+          f"{a.bufs or 'as many as fit'}; card folder /models/{sd_dir}")
     print(f"sd/experts.bin {L * E * stride:,} bytes, sd/embed.bin {model.V * SD_EMBED_STRIDE:,} bytes")
 
 

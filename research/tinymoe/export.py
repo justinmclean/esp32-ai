@@ -238,7 +238,7 @@ if __name__ == "__main__":
     ap.add_argument("art")
     ap.add_argument("--hf", default="hf", help="folder under art with the weights (hf_ft: finetune.py's)")
     ap.add_argument("--out", help="folder under art to write to (default: art itself)")
-    ap.add_argument("--sd-dir", help="card folder the board reads (default /tinymoe)")
+    ap.add_argument("--sd-dir", help="folder in /models on the card the board reads (default tinymoe)")
     ap.add_argument("--lowrank", type=int, default=0, help="rank of the output head's prefilter (0: none)")
     ap.add_argument("--keep", type=int, default=512, help="tokens the prefilter passes to the full head")
     a = ap.parse_args()

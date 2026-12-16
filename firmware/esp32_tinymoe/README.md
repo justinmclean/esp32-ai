@@ -9,7 +9,7 @@ it faster, is in
 | Where | What |
 |---|---|
 | Flash, `model` partition at `0x190000` (`core.bin`, 15 MB) | attention, routers, norms, output head, tokeniser, and the 12 most used experts |
-| microSD, `/tinymoe/` | `experts.bin` (all 80 experts, 31 MB) and `embed.bin` (the input embedding, 8 MB) |
+| microSD, `/models/tinymoe/` | `experts.bin` (all 80 experts, 31 MB) and `embed.bin` (the input embedding, 8 MB) |
 | PSRAM | a cache of about 18 experts, and the attention cache |
 
 A reader task on the second core reads experts from the card while the first computes,

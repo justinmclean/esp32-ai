@@ -58,19 +58,12 @@
 > [`research/tinymoe`](research/tinymoe). The write-up:
 > [Running a 100M-parameter model on a $50 microcontroller, off its SD card](https://dev.to/justinmclean/running-a-100m-parameter-model-on-a-50-microcontroller-off-its-sd-card-4pgh).
 >
-> **Bird song spotter: 20 Sydney birds from the microphone.**
-> [`firmware/esp32_birdsong`](firmware/esp32_birdsong) listens through the CoreS3's
-> microphone, names the bird it hears every 1.5 s, and logs calls and bouts to the SD card.
-> The model is a small ESP-DL backbone plus one tiny expert per bird, so a bird can be added
-> by training a single layer, without retraining the backbone. The training, export and
-> streaming tests are in [`research/birds`](research/birds), with recordings from
-> xeno-canto labelled by BirdNET.
->
 > The apps: [Recipe Maker](https://github.com/justinmclean/esp32-recipe-maker),
 > [Sprite Maker](https://github.com/justinmclean/esp32-sprite-maker),
 > [Card Maker](https://github.com/justinmclean/esp32-card-maker),
-> [Cocktail Maker](https://github.com/justinmclean/esp32-cocktail-maker) and
-> [Bard Lite](https://github.com/justinmclean/esp32-bard-lite). The rest of this README is
+> [Cocktail Maker](https://github.com/justinmclean/esp32-cocktail-maker),
+> [Bard Lite](https://github.com/justinmclean/esp32-bard-lite) and
+> [Bird Song Spotter](https://github.com/justinmclean/esp32-birdsong). The rest of this README is
 > slvDev's, unchanged.
 
 ![28.9M-parameter LLM running on an ESP32-S3](media/esp32-ple-demo.gif)

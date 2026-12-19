@@ -62,8 +62,9 @@
 > [Sprite Maker](https://github.com/justinmclean/esp32-sprite-maker),
 > [Card Maker](https://github.com/justinmclean/esp32-card-maker),
 > [Cocktail Maker](https://github.com/justinmclean/esp32-cocktail-maker),
-> [Bard Lite](https://github.com/justinmclean/esp32-bard-lite) and
-> [Bird Song Spotter](https://github.com/justinmclean/esp32-birdsong). The rest of this README is
+> [Bard Lite](https://github.com/justinmclean/esp32-bard-lite),
+> [Bird Song Spotter](https://github.com/justinmclean/esp32-birdsong) and
+> [Word Predictor](https://github.com/justinmclean/esp32-word-predictor). The rest of this README is
 > slvDev's, unchanged.
 
 ![28.9M-parameter LLM running on an ESP32-S3](media/esp32-ple-demo.gif)
@@ -171,7 +172,6 @@ what is left out and how it runs is in
 - [Barista](https://huggingface.co/slvDev/esp32-ai-barista) - espresso question answering
 - [TinyStories](https://huggingface.co/slvDev/esp32-ai-tinystories) - story generation
 - [Fly](https://huggingface.co/slvDev/esp32-ai-fly) - fruit fly connectome escaping a spider
-- [Word predictor](https://huggingface.co/jmclean/esp32-word-predictor) - next-word suggestions for a touchscreen keyboard (`firmware/esp32_wordpred`); [try it in your browser](https://huggingface.co/spaces/jmclean/esp32-word-predictor-demo)
 
 ## Commands
 

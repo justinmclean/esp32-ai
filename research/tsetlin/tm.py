@@ -40,8 +40,9 @@ test = np.array([zlib.crc32(rows[i]['addr'].encode()) % 5 == 0 for i in use])   
 print(f'{len(rows)} adverts, {len(use)} labelled in {len(classes)} kinds, {len(vocab)} features; '
       f'train {(~test).sum()}, test {test.sum()}')
 
-clauses, T, s, epochs = 200, 50, 5.0, 40
-budget = int(sys.argv[4]) if len(sys.argv) > 4 else 3     # most features a clause may use
+budget = int(sys.argv[4]) if len(sys.argv) > 4 else 2     # most features a clause may use
+# Settings from sweep.py, tuned on validation devices, not the test ones.
+clauses, T, s, epochs = (800, 25, 10.0, 40) if budget <= 2 else (400, 50, 5.0, 40)
 tm = MultiClassTsetlinMachine(clauses, T, s, max_included_literals=budget)
 print(f'{clauses} clauses a kind, T {T}, s {s}, at most {budget} features a clause')
 for e in range(epochs):

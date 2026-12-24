@@ -34,7 +34,7 @@ cls = {k: n for n, k in enumerate(classes)}
 use = np.array([i for i, k in enumerate(kinds) if k in cls])
 y = np.array([cls[kinds[i]] for i in use], dtype=np.uint32)
 fold = np.array([zlib.crc32(rows[i]['addr'].encode()) % 5 for i in use])
-clauses, T, s, epochs = 200, 50, 5.0, 40
+clauses, T, s, epochs = 400, 50, 5.0, 40     # from sweep.py, no clause limit
 
 
 def run(k):                                    # train on four fifths, vote on the fifth
